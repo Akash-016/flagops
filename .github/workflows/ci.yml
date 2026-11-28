@@ -279,6 +279,41 @@ jobs:
           expect_exit 0 $cli drift
           expect_exit 0 $readonly_cli drift
 
+          echo "--- feature versioning (v2): plan and drift work in both modes, apply stops"
+          v2_env=$(curl -sf -X POST -H "$auth" -H "Content-Type: application/json" \
+            -d "{\"name\":\"CI Versioned\",\"project\":$FLAGSMITH_PROJECT}" "$FLAGSMITH_API_URL/environments/")
+          v2_key=$(echo "$v2_env" | jq -r .api_key); v2_id=$(echo "$v2_env" | jq -r .id)
+          curl -sf -X POST -H "$auth" "$FLAGSMITH_API_URL/environments/$v2_key/enable-v2-versioning/" > /dev/null
+          for i in $(seq 1 60); do # the task processor turns it on
+            [ "$(curl -sf -H "$auth" "$FLAGSMITH_API_URL/environments/$v2_key/" | jq -r .use_v2_feature_versioning)" = true ] && break
+            sleep 2
+          done
+          [ "$(curl -sf -H "$auth" "$FLAGSMITH_API_URL/environments/$v2_key/" | jq -r .use_v2_feature_versioning)" = true ]
+          v2_ro=$(curl -sf -X POST -H "$auth" -H "Content-Type: application/json" -d '{"name": "ci"}' "$FLAGSMITH_API_URL/environments/$v2_key/api-keys/" | jq -r .key)
+          v2_readonly_cli="env FLAGSMITH_ADMIN_KEY=wrong-on-purpose FLAGSMITH_ENVIRONMENT_KEYS=$(echo $keys $v2_ro | tr ' ' ',') $cli"
+          $cli pull
+          expect_exit 0 $cli drift
+          expect_exit 0 $v2_readonly_cli drift
+          banner=$(curl -sf -H "$auth" "$FLAGSMITH_API_URL/projects/$FLAGSMITH_PROJECT/features/?search=banner_message" \
+            | jq -r '(.results? // .) | .[] | select(.name=="banner_message") | .id')
+          curl -sf -X POST -H "$auth" -H "Content-Type: application/json" "$FLAGSMITH_API_URL/environments/$v2_id/features/$banner/versions/" \
+            -d '{"publish_immediately":true,"feature_states_to_update":[{"feature_segment":null,"enabled":true,"feature_state_value":{"type":"unicode","string_value":"versioned"}}]}' > /dev/null
+          $cli drift | tee drift.txt || true
+          grep -q 'banner_message: .*"versioned" (changed outside Git)' drift.txt
+          expect_exit 2 $v2_readonly_cli drift
+          $cli plan --no-code | tee plan.txt
+          grep -q 'banner_message: .*"versioned"' plan.txt
+          expect_exit 1 sh -c "$cli apply --yes > refused.txt 2>&1"
+          cat refused.txt
+          grep -q "uses feature versioning (v2)" refused.txt
+          expect_exit 2 $cli drift # apply changed nothing
+          $cli pull
+          expect_exit 0 $cli drift
+          expect_exit 0 $v2_readonly_cli drift
+          curl -sf -X DELETE -H "$auth" "$FLAGSMITH_API_URL/environments/$v2_key/" > /dev/null
+          rm flags/ci-versioned.yaml
+          expect_exit 0 $cli drift
+
           echo "--- a dashboard change for the Action steps below to find and fix"
           curl -sf -X PATCH -H "$auth" -H "Content-Type: application/json" \
             -d '{"enabled": false}' "$FLAGSMITH_API_URL/environments/$env_key/featurestates/$state/" > /dev/null
