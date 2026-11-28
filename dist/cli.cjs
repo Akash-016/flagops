@@ -32168,6 +32168,9 @@ function explain(path6, output2) {
   if (/billing plan/i.test(output2)) {
     return "GitHub's plan for this repository doesn't allow required reviewers (in private repositories they need GitHub Enterprise). Make the repository public, or run again without --reviewer to set up everything else.";
   }
+  if (/HTTP 409/.test(output2) && path6.endsWith("/actions/permissions/workflow")) {
+    return "an organization or enterprise policy sets the workflow permissions; change them there.";
+  }
   if (/HTTP 403|Resource not accessible|Must have admin rights/i.test(output2)) {
     return "you need admin rights on the repository (and a gh login with the repo scope: gh auth refresh -s repo).";
   }
@@ -32278,12 +32281,52 @@ function rulesetTitle(o, branch) {
   if (o.approvals === 0) return head + `you're the only maintainer, so pull requests need no approval; add --reviewer <teammate> for real review. Also ${rest}`;
   return head + `pull requests with ${o.approvals} approval${o.approvals === 1 ? "" : "s"}, no code owner review, ${rest}. Warning: you're the only maintainer and can't approve your own pull requests, so you may be unable to merge; use --approvals 0 or add --reviewer <teammate>`;
 }
-function planSetup(gh, o) {
+function workflowPermissions(gh, repo) {
+  const r = gh(["api", "-X", "GET", "-H", "Accept: application/vnd.github+json", `repos/${repo}/actions/permissions/workflow`]);
+  if (r.status !== 0) return { error: explain("", r.stderr + r.stdout) };
+  try {
+    const p = JSON.parse(r.stdout);
+    if (typeof p?.default_workflow_permissions === "string" && typeof p.can_approve_pull_request_reviews === "boolean") {
+      return { current: { default_workflow_permissions: p.default_workflow_permissions, can_approve_pull_request_reviews: p.can_approve_pull_request_reviews } };
+    }
+    return { error: "GitHub's answer didn't include them" };
+  } catch {
+    return { error: "GitHub's answer wasn't JSON" };
+  }
+}
+function workflowPermissionSteps(gh, repo, notes) {
+  const found = workflowPermissions(gh, repo);
+  if (!found.current) {
+    notes.push(
+      `Couldn't read the repository's Actions workflow permissions (${found.error}); an organization or enterprise policy may set them. Check by hand in Settings -> Actions -> General -> Workflow permissions: "Read repository contents and packages permissions" selected and "Allow GitHub Actions to create and approve pull requests" off. Otherwise any workflow could approve a flags pull request in place of a person.`
+    );
+    return [];
+  }
+  const path6 = `repos/${repo}/actions/permissions/workflow`;
+  const steps = [];
+  if (found.current.can_approve_pull_request_reviews) {
+    const body = { default_workflow_permissions: found.current.default_workflow_permissions, can_approve_pull_request_reviews: false };
+    steps.push({
+      title: `Actions: turn off "Allow GitHub Actions to create and approve pull requests", so no workflow can approve a flags pull request in place of a person`,
+      run: () => api(gh, "PUT", path6, body)
+    });
+  }
+  if (found.current.default_workflow_permissions === "write") {
+    const body = { default_workflow_permissions: "read", can_approve_pull_request_reviews: false };
+    steps.push({
+      title: `Actions: GITHUB_TOKEN gets read access by default, not write (the FlagOps workflows ask for what they need)`,
+      run: () => api(gh, "PUT", path6, body)
+    });
+  }
+  return steps;
+}
+function planSetup(gh, o, notes = []) {
   const reviewerIds = () => o.reviewers.map((login) => api(gh, "GET", `users/${login}`).id);
   const branch = defaultBranch(gh, o.repo);
   const ruleset = rulesetBody(o.approvals, codeOwnerReview(o));
   const staleNonProd = stalePolicies(gh, o.repo, "non-production", branch);
   const staleProd = stalePolicies(gh, o.repo, "production", branch);
+  const workflowSteps = workflowPermissionSteps(gh, o.repo, notes);
   return [
     {
       title: `Variable FLAGSMITH_API_URL = ${o.apiUrl}`,
@@ -32314,7 +32357,8 @@ function planSetup(gh, o) {
         if (existing) api(gh, "PUT", `repos/${o.repo}/rulesets/${existing.id}`, ruleset);
         else api(gh, "POST", `repos/${o.repo}/rulesets`, ruleset);
       }
-    }
+    },
+    ...workflowSteps
   ];
 }
 function otherWriters(gh, repo, me) {
@@ -32549,7 +32593,9 @@ program2.command("setup-github").description("Set up the GitHub side for this re
   const mode = reviewMode(me, reviewers, givenApprovals, writers);
   for (const note of mode.notes) console.log(`Note: ${note}`);
   const { solo, blockAdminBypass, approvals, teammates } = mode;
-  const steps = planSetup(realGh, { repo, apiUrl, adminKey, environmentKeys, reviewers, approvals, blockAdminBypass, solo });
+  const planNotes = [];
+  const steps = planSetup(realGh, { repo, apiUrl, adminKey, environmentKeys, reviewers, approvals, blockAdminBypass, solo }, planNotes);
+  for (const note of planNotes) console.log(`Note: ${note}`);
   console.log(`
 Plan for ${repo}:`);
   for (const step of steps) console.log(`  - ${step.title}`);

@@ -7,6 +7,7 @@ import {
   codeownersPattern,
   findCodeowners,
   stalePolicies,
+  workflowPermissions,
   ensureServerKeys,
   otherWriters,
   planSetup,
@@ -38,6 +39,7 @@ function fakeGh(
     fail?: string;
     branch?: string | null;
     collaborators?: unknown;
+    workflow?: unknown; // the answer to GET actions/permissions/workflow
   } = {},
 ) {
   const calls: { args: string[]; input?: string }[] = [];
@@ -54,6 +56,9 @@ function fakeGh(
       const list = Array.isArray(state.policies) ? state.policies : (state.policies?.[env] ?? []);
       const policies = list.map((p, i) => (typeof p === "string" ? { id: i + 1, name: p } : p));
       return { status: 0, stdout: JSON.stringify({ branch_policies: policies }), stderr: "" };
+    }
+    if (path === "repos/o/r/actions/permissions/workflow" && args[2] === "GET") {
+      return { status: 0, stdout: JSON.stringify(state.workflow ?? { default_workflow_permissions: "read", can_approve_pull_request_reviews: false }), stderr: "" };
     }
     if (path === "repos/o/r/collaborators") return { status: 0, stdout: JSON.stringify(state.collaborators ?? []), stderr: "" };
     if (path === "repos/o/r/rulesets" && args[2] === "GET") return { status: 0, stdout: JSON.stringify(state.rulesets ?? []), stderr: "" };
@@ -492,5 +497,87 @@ describe("FlagsmithClient.listServerKeys", () => {
     vi.stubGlobal("fetch", fetch);
     expect(await new FlagsmithClient("https://f.example/api/v1", "x").listServerKeys("env")).toEqual([{ name: "a" }, { name: "b" }]);
     expect(fetch.mock.calls[0][0]).toBe("https://f.example/api/v1/environments/env/api-keys/");
+  });
+});
+
+describe("Actions workflow permissions", () => {
+  const workflowPuts = (calls: { args: string[]; input?: string }[]) =>
+    calls.filter((c) => c.args[2] === "PUT" && c.args[5] === "repos/o/r/actions/permissions/workflow").map(body);
+
+  it("turns off workflow approval of pull requests, keeping the token default", () => {
+    const { gh, calls } = fakeGh({ workflow: { default_workflow_permissions: "read", can_approve_pull_request_reviews: true } });
+    const notes: string[] = [];
+    const steps = planSetup(gh, options, notes);
+    expect(steps).toHaveLength(6);
+    expect(steps[5].title).toContain('turn off "Allow GitHub Actions to create and approve pull requests"');
+    expect(notes).toEqual([]);
+    expect(runSetup(steps, () => {})).toEqual({ done: 6 });
+    expect(workflowPuts(calls)).toEqual([{ default_workflow_permissions: "read", can_approve_pull_request_reviews: false }]);
+  });
+
+  it("adds no step when approval is off and the default is read, so a re-run changes nothing", () => {
+    const { gh, calls } = fakeGh({ workflow: { default_workflow_permissions: "read", can_approve_pull_request_reviews: false } });
+    const notes: string[] = [];
+    const steps = planSetup(gh, options, notes);
+    expect(steps).toHaveLength(5);
+    expect(steps.some((st) => st.title.startsWith("Actions:"))).toBe(false);
+    expect(notes).toEqual([]);
+    runSetup(steps, () => {});
+    expect(workflowPuts(calls)).toEqual([]);
+  });
+
+  it("sets a write default to read", () => {
+    const { gh, calls } = fakeGh({ workflow: { default_workflow_permissions: "write", can_approve_pull_request_reviews: false } });
+    const steps = planSetup(gh, options);
+    expect(steps).toHaveLength(6);
+    expect(steps[5].title).toContain("read access by default");
+    runSetup(steps, () => {});
+    expect(workflowPuts(calls)).toEqual([{ default_workflow_permissions: "read", can_approve_pull_request_reviews: false }]);
+  });
+
+  it("fixes both when approval is on and the default is write, ending at read and off", () => {
+    const { gh, calls } = fakeGh({ workflow: { default_workflow_permissions: "write", can_approve_pull_request_reviews: true } });
+    const steps = planSetup(gh, options);
+    expect(steps).toHaveLength(7);
+    runSetup(steps, () => {});
+    expect(workflowPuts(calls)).toEqual([
+      { default_workflow_permissions: "write", can_approve_pull_request_reviews: false },
+      { default_workflow_permissions: "read", can_approve_pull_request_reviews: false },
+    ]);
+  });
+
+  it("only adds a note when the permissions can't be read (404, 403, odd answer)", () => {
+    const answers = [
+      { status: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" },
+      { status: 1, stdout: "", stderr: "gh: Resource not accessible by integration (HTTP 403)" },
+      { status: 0, stdout: JSON.stringify({ enabled: true }), stderr: "" },
+      { status: 0, stdout: "not json", stderr: "" },
+    ];
+    for (const answer of answers) {
+      const fake = fakeGh();
+      const gh: Gh = (args, input) => (args[5] === "repos/o/r/actions/permissions/workflow" ? (fake.calls.push({ args, input }), answer) : fake.gh(args, input));
+      const notes: string[] = [];
+      const steps = planSetup(gh, options, notes);
+      expect(steps).toHaveLength(5);
+      expect(notes).toHaveLength(1);
+      expect(notes[0]).toContain("Couldn't read the repository's Actions workflow permissions");
+      expect(notes[0]).toContain("Allow GitHub Actions to create and approve pull requests");
+      expect(runSetup(steps, () => {}).failed).toBeUndefined();
+      expect(workflowPuts(fake.calls)).toEqual([]);
+    }
+  });
+
+  it("explains a refused change when an organization policy sets the permissions", () => {
+    const fake = fakeGh({ workflow: { default_workflow_permissions: "read", can_approve_pull_request_reviews: true } });
+    const gh: Gh = (args, input) =>
+      args[2] === "PUT" && args[5] === "repos/o/r/actions/permissions/workflow" ? { status: 1, stdout: "", stderr: "gh: Conflict (HTTP 409)" } : fake.gh(args, input);
+    const result = runSetup(planSetup(gh, options), () => {});
+    expect(result.done).toBe(5);
+    expect(result.failed).toContain("organization or enterprise policy");
+  });
+
+  it("reads the two fields", () => {
+    const { gh } = fakeGh({ workflow: { default_workflow_permissions: "write", can_approve_pull_request_reviews: true, extra: 1 } });
+    expect(workflowPermissions(gh, "o/r")).toEqual({ current: { default_workflow_permissions: "write", can_approve_pull_request_reviews: true } });
   });
 });

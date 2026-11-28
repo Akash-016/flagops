@@ -155,7 +155,9 @@ program
     const mode = reviewMode(me, reviewers, givenApprovals, writers);
     for (const note of mode.notes) console.log(`Note: ${note}`);
     const { solo, blockAdminBypass, approvals, teammates } = mode;
-    const steps = planSetup(realGh, { repo, apiUrl, adminKey, environmentKeys, reviewers, approvals, blockAdminBypass, solo });
+    const planNotes: string[] = [];
+    const steps = planSetup(realGh, { repo, apiUrl, adminKey, environmentKeys, reviewers, approvals, blockAdminBypass, solo }, planNotes);
+    for (const note of planNotes) console.log(`Note: ${note}`);
     console.log(`\nPlan for ${repo}:`);
     for (const step of steps) console.log(`  - ${step.title}`);
     // The local CODEOWNERS only matters when this folder is the repository being set up. GitHub
