@@ -1,6 +1,18 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FlagsmithClient, type ServerKey } from "./flagsmith.js";
-import { ensureServerKeys, planSetup, RULESET_NAME, runSetup, type Gh, type KeyClient, type SetupOptions } from "./setup.js";
+import {
+  codeOwnerReview,
+  codeownersOnlyMe,
+  ensureServerKeys,
+  otherWriters,
+  planSetup,
+  reviewMode,
+  RULESET_NAME,
+  runSetup,
+  type Gh,
+  type KeyClient,
+  type SetupOptions,
+} from "./setup.js";
 
 const options: SetupOptions = {
   repo: "o/r",
@@ -14,19 +26,32 @@ const options: SetupOptions = {
 };
 
 // A fake gh: answers GET requests from \`state\`, records every call with its stdin.
-function fakeGh(state: { rulesets?: { id: number; name: string }[]; policies?: string[]; fail?: string; branch?: string | null } = {}) {
+type Policy = string | { id: number; name: string; type?: string };
+function fakeGh(
+  state: {
+    rulesets?: { id: number; name: string }[];
+    policies?: Policy[] | Record<string, Policy[]>; // one list for both environments, or one per environment
+    fail?: string;
+    branch?: string | null;
+    collaborators?: unknown;
+  } = {},
+) {
   const calls: { args: string[]; input?: string }[] = [];
   const gh: Gh = (args, input) => {
     calls.push({ args, input });
-    const path = args[0] === "api" ? args[5] : "";
+    const path = args[0] === "api" ? args[5].split("?")[0] : "";
     if (state.fail && args.join(" ").includes(state.fail)) return { status: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
     if (path === "repos/o/r" && args[2] === "GET") {
       return { status: 0, stdout: JSON.stringify(state.branch === null ? {} : { default_branch: state.branch ?? "main" }), stderr: "" };
     }
     if (path === "users/teammate") return { status: 0, stdout: JSON.stringify({ id: 77 }), stderr: "" };
     if (path.endsWith("/deployment-branch-policies") && args[2] === "GET") {
-      return { status: 0, stdout: JSON.stringify({ branch_policies: (state.policies ?? []).map((name) => ({ name })) }), stderr: "" };
+      const env = path.split("/")[4];
+      const list = Array.isArray(state.policies) ? state.policies : (state.policies?.[env] ?? []);
+      const policies = list.map((p, i) => (typeof p === "string" ? { id: i + 1, name: p } : p));
+      return { status: 0, stdout: JSON.stringify({ branch_policies: policies }), stderr: "" };
     }
+    if (path === "repos/o/r/collaborators") return { status: 0, stdout: JSON.stringify(state.collaborators ?? []), stderr: "" };
     if (path === "repos/o/r/rulesets" && args[2] === "GET") return { status: 0, stdout: JSON.stringify(state.rulesets ?? []), stderr: "" };
     return { status: 0, stdout: "", stderr: "" };
   };
@@ -155,6 +180,134 @@ describe("setup-github", () => {
     expect(runSetup(steps, () => {})).toEqual({ done: 5 });
     const pr = body(calls.find((c) => c.args[5] === "repos/o/r/rulesets" && c.args[2] === "POST")!).rules[2];
     expect(pr.parameters).toMatchObject({ required_approving_review_count: 2, require_code_owner_review: false });
+  });
+
+  it("removes old deployment branch policies named in the plan and keeps the default branch one", () => {
+    const { gh, calls } = fakeGh({
+      policies: {
+        "non-production": [{ id: 5, name: "main", type: "branch" }, { id: 6, name: "master", type: "branch" }, { id: 7, name: "*" }],
+        production: [{ id: 8, name: "main" }, { id: 9, name: "main", type: "tag" }],
+      },
+    });
+    const steps = planSetup(gh, options);
+    expect(steps[2].title).toContain(`, remove old deployment branch policies "master", "*"`);
+    expect(steps[3].title).toContain(`, remove old deployment branch policy "main" (tag)`);
+    expect(runSetup(steps, () => {})).toEqual({ done: 5 });
+    expect(calls.filter((c) => c.args[2] === "DELETE").map((c) => c.args[5])).toEqual([
+      "repos/o/r/environments/non-production/deployment-branch-policies/6",
+      "repos/o/r/environments/non-production/deployment-branch-policies/7",
+      "repos/o/r/environments/production/deployment-branch-policies/9",
+    ]);
+    // The default branch policy was already there: nothing added.
+    expect(calls.some((c) => c.args[2] === "POST" && c.args[5].endsWith("/deployment-branch-policies"))).toBe(false);
+  });
+
+  it("removes nothing when only the default branch policy exists, or the environment is new", () => {
+    const again = fakeGh({ policies: ["main"] });
+    const steps = planSetup(again.gh, options);
+    expect(steps[2].title).not.toContain("remove");
+    runSetup(steps, () => {});
+    expect(again.calls.some((c) => c.args[2] === "DELETE")).toBe(false);
+
+    // Plan-time read fails (environment not created yet): plan still works, nothing removed.
+    const fresh = fakeGh({ fail: "GET -H Accept: application/vnd.github+json repos/o/r/environments/production/deployment-branch-policies" });
+    const freshSteps = planSetup(fresh.gh, options);
+    expect(freshSteps[3].title).not.toContain("remove");
+  });
+
+  it("removes only what the plan named, even if more appears before the run", () => {
+    const state: { policies: Policy[] } = { policies: ["main", { id: 2, name: "master" }] };
+    const { gh, calls } = fakeGh(state);
+    const steps = planSetup(gh, options);
+    state.policies.push({ id: 3, name: "release" });
+    runSetup(steps, () => {});
+    expect(calls.filter((c) => c.args[2] === "DELETE").map((c) => c.args[5].split("/").at(-1))).toEqual(["2", "2"]);
+  });
+
+  it("asks for code owner review only in team mode with approvals", () => {
+    expect(codeOwnerReview({ solo: false, approvals: 1 })).toBe(true);
+    expect(codeOwnerReview({ solo: false, approvals: 0 })).toBe(false);
+    expect(codeOwnerReview({ solo: true, approvals: 2 })).toBe(false);
+  });
+
+  it("team repository with --approvals 0: no review in the ruleset, and the plan says so", () => {
+    const { gh, calls } = fakeGh();
+    const steps = planSetup(gh, { ...options, reviewers: [], blockAdminBypass: false, solo: false, approvals: 0 });
+    expect(steps[4].title).toContain("pull requests need no approval and no code owner review (--approvals 0), although others can write here");
+    runSetup(steps, () => {});
+    const pr = body(calls.find((c) => c.args[5] === "repos/o/r/rulesets" && c.args[2] === "POST")!).rules[2];
+    expect(pr.parameters).toMatchObject({ required_approving_review_count: 0, require_code_owner_review: false });
+  });
+});
+
+describe("team or solo", () => {
+  const collaborators = [
+    { login: "Me", permissions: { admin: true, push: true } },
+    { login: "reader", permissions: { pull: true, push: false } },
+    { login: "writer", permissions: { push: true } },
+    { login: "keeper", permissions: { push: false }, role_name: "maintain" },
+  ];
+
+  it("finds other people with write access or more, but not me or readers", () => {
+    const { gh, calls } = fakeGh({ collaborators });
+    expect(otherWriters(gh, "o/r", "me")).toEqual({ others: ["writer", "keeper"] });
+    expect(calls[0].args[5]).toBe("repos/o/r/collaborators?affiliation=all&per_page=100");
+    expect(otherWriters(fakeGh({ collaborators: [collaborators[0], collaborators[1]] }).gh, "o/r", "me")).toEqual({ others: [] });
+  });
+
+  it("reports why the collaborators couldn't be read", () => {
+    const gh: Gh = () => ({ status: 1, stdout: "", stderr: "gh: Must have push access to view repository collaborators. (HTTP 403)" });
+    const w = otherWriters(gh, "o/r", "me");
+    expect(w.others).toEqual([]);
+    expect(w.error).toContain("admin rights");
+    expect(otherWriters(fakeGh({ collaborators: { message: "odd" } }).gh, "o/r", "me").error).toContain("didn't return a list");
+  });
+
+  it("team repository without --reviewer: 1 approval and code owner review, bypass stays on", () => {
+    const mode = reviewMode("me", [], undefined, { others: ["writer"] });
+    expect(mode).toMatchObject({ solo: false, blockAdminBypass: false, approvals: 1 });
+    expect(codeOwnerReview(mode)).toBe(true);
+    expect(mode.notes).toEqual(["Others can write to this repository (writer), so it is set up as a team repository: pull requests need 1 approval and code owner review."]);
+  });
+
+  it("honours an explicit --approvals 0 on a team repository, with a note", () => {
+    const mode = reviewMode("me", [], 0, { others: ["writer"] });
+    expect(mode).toMatchObject({ solo: false, approvals: 0 });
+    expect(codeOwnerReview(mode)).toBe(false);
+    expect(mode.notes.at(-1)).toContain("won't need anyone's review");
+  });
+
+  it("falls back to the team default when the collaborators can't be read", () => {
+    const mode = reviewMode("me", [], undefined, { others: [], error: "you need admin rights" });
+    expect(mode).toMatchObject({ solo: false, blockAdminBypass: false, approvals: 1 });
+    expect(mode.notes[0]).toMatch(/^Couldn't read who else can write to the repository \(you need admin rights\), so assuming a team/);
+  });
+
+  it("solo repository: 0 approvals, no code owner review, bypass on", () => {
+    const mode = reviewMode("me", ["ME"], undefined, { others: [] });
+    expect(mode).toEqual({ solo: true, blockAdminBypass: false, approvals: 0, notes: [] });
+    expect(codeOwnerReview(mode)).toBe(false);
+  });
+
+  it("a teammate reviewer means team and no admin bypass, without extra notes", () => {
+    expect(reviewMode("me", ["@teammate"], undefined, { others: [] })).toEqual({ solo: false, blockAdminBypass: true, approvals: 1, notes: [] });
+    expect(reviewMode("me", ["teammate"], 3, { others: [], error: "403" })).toMatchObject({ solo: false, approvals: 3, notes: [] });
+  });
+});
+
+describe("codeownersOnlyMe", () => {
+  it("is true when only I own /.github/", () => {
+    expect(codeownersOnlyMe("# Changes to workflows need review from:\n/.github/ @Me\n", "me")).toBe(true);
+    expect(codeownersOnlyMe("/.github/ @me\r\n.github/workflows/ me # inline comment\r\n", "ME")).toBe(true);
+  });
+
+  it("is false when a teammate is listed, or no line covers .github", () => {
+    expect(codeownersOnlyMe("/.github/ @me @teammate\n", "me")).toBe(false);
+    expect(codeownersOnlyMe("/.github/ @me\n/.github/workflows/ @org/team\n", "me")).toBe(false);
+    expect(codeownersOnlyMe("* @me\n/src/ @me\n", "me")).toBe(false);
+    expect(codeownersOnlyMe("# /.github/ @org/<your-team>\n", "me")).toBe(false);
+    expect(codeownersOnlyMe("", "me")).toBe(false);
+    expect(codeownersOnlyMe("/.githubx/ @me\n", "me")).toBe(false);
   });
 });
 

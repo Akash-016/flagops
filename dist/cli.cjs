@@ -7567,6 +7567,7 @@ var require_dist2 = __commonJS({
 
 // src/cli.ts
 var import_promises4 = require("node:fs/promises");
+var import_node_fs2 = require("node:fs");
 var import_node_path5 = __toESM(require("node:path"), 1);
 
 // node_modules/commander/lib/error.js
@@ -31938,7 +31939,24 @@ function defaultBranch(gh, repo) {
   if (typeof branch !== "string" || branch === "") throw new SetupError(`GET repos/${repo}: GitHub didn't say which branch is the default`);
   return branch;
 }
-function environment(gh, repo, name, branch, reviewerIds, blockAdminBypass) {
+var isBranchPolicy = (p, branch) => p.name === branch && (p.type ?? "branch") === "branch";
+function listPolicies(gh, repo, name) {
+  const r = api(gh, "GET", `repos/${repo}/environments/${name}/deployment-branch-policies?per_page=100`);
+  return Array.isArray(r?.branch_policies) ? r.branch_policies : [];
+}
+function stalePolicies(gh, repo, name, branch) {
+  try {
+    return listPolicies(gh, repo, name).filter((p) => !isBranchPolicy(p, branch));
+  } catch {
+    return [];
+  }
+}
+function policyTitle(stale) {
+  if (stale.length === 0) return "";
+  const names = stale.map((p) => `"${p.name}"${p.type === "tag" ? " (tag)" : ""}`).join(", ");
+  return `, remove old deployment branch polic${stale.length === 1 ? "y" : "ies"} ${names}`;
+}
+function environment(gh, repo, name, branch, reviewerIds, blockAdminBypass, remove = []) {
   const body = {
     deployment_branch_policy: { protected_branches: false, custom_branch_policies: true }
   };
@@ -31948,12 +31966,18 @@ function environment(gh, repo, name, branch, reviewerIds, blockAdminBypass) {
     body.prevent_self_review = true;
   }
   api(gh, "PUT", `repos/${repo}/environments/${name}`, body);
-  const policies = api(gh, "GET", `repos/${repo}/environments/${name}/deployment-branch-policies`);
-  if (!policies.branch_policies.some((p) => p.name === branch && (p.type ?? "branch") === "branch")) {
+  const policies = listPolicies(gh, repo, name);
+  if (!policies.some((p) => isBranchPolicy(p, branch))) {
     api(gh, "POST", `repos/${repo}/environments/${name}/deployment-branch-policies`, { name: branch, type: "branch" });
   }
+  const planned = new Set(remove.map((p) => p.id));
+  for (const p of policies) {
+    if (planned.has(p.id) && !isBranchPolicy(p, branch)) {
+      api(gh, "DELETE", `repos/${repo}/environments/${name}/deployment-branch-policies/${p.id}`);
+    }
+  }
 }
-function rulesetBody(approvals, codeOwnerReview = true) {
+function rulesetBody(approvals, codeOwnerReview2 = true) {
   return {
     name: RULESET_NAME,
     target: "branch",
@@ -31967,7 +31991,7 @@ function rulesetBody(approvals, codeOwnerReview = true) {
         parameters: {
           required_approving_review_count: approvals,
           dismiss_stale_reviews_on_push: true,
-          require_code_owner_review: codeOwnerReview,
+          require_code_owner_review: codeOwnerReview2,
           require_last_push_approval: false,
           required_review_thread_resolution: false
         }
@@ -31979,9 +32003,15 @@ function rulesetBody(approvals, codeOwnerReview = true) {
     ]
   };
 }
+function codeOwnerReview(o) {
+  return !o.solo && o.approvals > 0;
+}
 function rulesetTitle(o, branch) {
   const rest = `the "validate" check, no force-push or deletion`;
   const head = `Ruleset "${RULESET_NAME}" on the default branch (${branch}): `;
+  if (!o.solo && o.approvals === 0) {
+    return head + `pull requests need no approval and no code owner review (--approvals 0), although others can write here. Also ${rest}`;
+  }
   if (!o.solo) return head + `pull requests with ${o.approvals} approval${o.approvals === 1 ? "" : "s"} and code owner review, ${rest}`;
   if (o.approvals === 0) return head + `you're the only maintainer, so pull requests need no approval; add --reviewer <teammate> for real review. Also ${rest}`;
   return head + `pull requests with ${o.approvals} approval${o.approvals === 1 ? "" : "s"}, no code owner review, ${rest}. Warning: you're the only maintainer and can't approve your own pull requests, so you may be unable to merge; use --approvals 0 or add --reviewer <teammate>`;
@@ -31989,7 +32019,9 @@ function rulesetTitle(o, branch) {
 function planSetup(gh, o) {
   const reviewerIds = () => o.reviewers.map((login) => api(gh, "GET", `users/${login}`).id);
   const branch = defaultBranch(gh, o.repo);
-  const ruleset = rulesetBody(o.approvals, !o.solo);
+  const ruleset = rulesetBody(o.approvals, codeOwnerReview(o));
+  const staleNonProd = stalePolicies(gh, o.repo, "non-production", branch);
+  const staleProd = stalePolicies(gh, o.repo, "production", branch);
   return [
     {
       title: `Variable FLAGSMITH_API_URL = ${o.apiUrl}`,
@@ -32000,16 +32032,16 @@ function planSetup(gh, o) {
       run: () => run(gh, ["secret", "set", "FLAGSMITH_ENVIRONMENT_KEYS", "--repo", o.repo], o.environmentKeys.join(" "))
     },
     {
-      title: `Environment "non-production": deployments from ${branch} only, secret FLAGSMITH_ADMIN_KEY`,
+      title: `Environment "non-production": deployments from ${branch} only, secret FLAGSMITH_ADMIN_KEY` + policyTitle(staleNonProd),
       run: () => {
-        environment(gh, o.repo, "non-production", branch, []);
+        environment(gh, o.repo, "non-production", branch, [], void 0, staleNonProd);
         run(gh, ["secret", "set", "FLAGSMITH_ADMIN_KEY", "--env", "non-production", "--repo", o.repo], o.adminKey);
       }
     },
     {
-      title: `Environment "production": deployments from ${branch} only, secret FLAGSMITH_ADMIN_KEY` + (o.reviewers.length > 0 ? `, required reviewers ${o.reviewers.join(", ")}, self-review blocked` : ", no reviewers (add --reviewer)") + (o.blockAdminBypass ? ", no admin bypass" : ""),
+      title: `Environment "production": deployments from ${branch} only, secret FLAGSMITH_ADMIN_KEY` + (o.reviewers.length > 0 ? `, required reviewers ${o.reviewers.join(", ")}, self-review blocked` : ", no reviewers (add --reviewer)") + (o.blockAdminBypass ? ", no admin bypass" : "") + policyTitle(staleProd),
       run: () => {
-        environment(gh, o.repo, "production", branch, reviewerIds(), o.blockAdminBypass);
+        environment(gh, o.repo, "production", branch, reviewerIds(), o.blockAdminBypass, staleProd);
         run(gh, ["secret", "set", "FLAGSMITH_ADMIN_KEY", "--env", "production", "--repo", o.repo], o.adminKey);
       }
     },
@@ -32022,6 +32054,50 @@ function planSetup(gh, o) {
       }
     }
   ];
+}
+function otherWriters(gh, repo, me) {
+  let list;
+  try {
+    list = api(gh, "GET", `repos/${repo}/collaborators?affiliation=all&per_page=100`);
+  } catch (err) {
+    return { others: [], error: err.message };
+  }
+  if (!Array.isArray(list)) return { others: [], error: "GitHub didn't return a list of collaborators" };
+  const others = [];
+  for (const c of list) {
+    if (!c || typeof c.login !== "string" || c.login.toLowerCase() === me.toLowerCase()) continue;
+    const p = c.permissions ?? {};
+    const role = typeof c.role_name === "string" ? c.role_name.toLowerCase() : "";
+    if (p.push === true || p.maintain === true || p.admin === true || ["write", "maintain", "admin"].includes(role)) others.push(c.login);
+  }
+  return { others };
+}
+function reviewMode(me, reviewers, givenApprovals, writers) {
+  const notes = [];
+  const blockAdminBypass = reviewers.some((r) => r.replace(/^@/, "").toLowerCase() !== me.toLowerCase());
+  const solo = !blockAdminBypass && !writers.error && writers.others.length === 0;
+  const approvals = givenApprovals ?? (solo ? 0 : 1);
+  const review = `${approvals} approval${approvals === 1 ? "" : "s"}${approvals > 0 ? " and code owner review" : ""}`;
+  if (!blockAdminBypass && writers.error) {
+    notes.push(`Couldn't read who else can write to the repository (${writers.error}), so assuming a team repository: pull requests need ${review}.`);
+  } else if (!blockAdminBypass && writers.others.length > 0) {
+    notes.push(`Others can write to this repository (${writers.others.join(", ")}), so it is set up as a team repository: pull requests need ${review}.`);
+  }
+  if (!solo && approvals === 0) notes.push("--approvals 0: pull requests to the default branch won't need anyone's review, although others can write here.");
+  return { solo, blockAdminBypass, approvals, notes };
+}
+function codeownersOnlyMe(text2, me) {
+  const owners = [];
+  let found = false;
+  for (const raw of text2.split(/\r?\n/)) {
+    const line = raw.replace(/(^|\s)#.*$/, "").trim();
+    if (!line) continue;
+    const [pattern, ...rest] = line.split(/\s+/);
+    if (!/^\/?\.github(\/|$)/.test(pattern) || rest.length === 0) continue;
+    found = true;
+    owners.push(...rest.map((o) => o.replace(/^@/, "").toLowerCase()));
+  }
+  return found && owners.every((o) => o === me.toLowerCase());
 }
 function runSetup(steps, log) {
   let done = 0;
@@ -32116,7 +32192,7 @@ Note: ${note}`);
   if (kept.length > 0) console.log("\nKept files weren't changed, so they may not match the list below. Run with --force to rewrite them.");
   console.log("\n" + checklist(options, repo));
 });
-program2.command("setup-github").description("Set up the GitHub side for this repo with the gh CLI: variable, secrets, environments, ruleset").option("--repo <owner/name>", "GitHub repository (default: this folder's origin remote)").option("-p, --project <id-or-name>", "Flagsmith project").option("--reviewer <login>", "GitHub user who may approve production (repeat for more)", collect).option("--approvals <n>", "approvals a pull request to the default branch needs (default: 1 with a teammate reviewer, 0 when you're the only maintainer)").option("--create-keys", "create the read-only server-side keys in Flagsmith (otherwise FLAGSMITH_ENVIRONMENT_KEYS is used)").option("-y, --yes", "don't ask for confirmation").action(async (opts) => {
+program2.command("setup-github").description("Set up the GitHub side for this repo with the gh CLI: variable, secrets, environments, ruleset").option("--repo <owner/name>", "GitHub repository (default: this folder's origin remote)").option("-p, --project <id-or-name>", "Flagsmith project").option("--reviewer <login>", "GitHub user who may approve production (repeat for more)", collect).option("--approvals <n>", "approvals a pull request to the default branch needs (default: 1 when a teammate reviewer is given or others can write to the repo, 0 when you're the only one)").option("--create-keys", "create the read-only server-side keys in Flagsmith (otherwise FLAGSMITH_ENVIRONMENT_KEYS is used)").option("-y, --yes", "don't ask for confirmation").action(async (opts) => {
   const givenApprovals = opts.approvals === void 0 ? void 0 : opts.approvals.trim() === "" ? Number.NaN : Number(opts.approvals);
   if (givenApprovals !== void 0 && (!Number.isInteger(givenApprovals) || givenApprovals < 0 || givenApprovals > 6)) {
     throw new Error("--approvals must be a whole number from 0 to 6");
@@ -32147,13 +32223,25 @@ program2.command("setup-github").description("Set up the GitHub side for this re
   if (reviewers.length === 1 && reviewers[0].toLowerCase() === me.toLowerCase()) {
     console.log("Note: you're the only reviewer, and self-review is blocked, so you can't approve your own production changes. Add a teammate with --reviewer.");
   }
-  const blockAdminBypass = reviewers.some((r) => r.toLowerCase() !== me.toLowerCase());
-  const solo = !blockAdminBypass;
-  const approvals = givenApprovals ?? (solo ? 0 : 1);
+  const writers = otherWriters(realGh, repo, me);
+  const mode = reviewMode(me, reviewers, givenApprovals, writers);
+  for (const note of mode.notes) console.log(`Note: ${note}`);
+  const { solo, blockAdminBypass, approvals } = mode;
   const steps = planSetup(realGh, { repo, apiUrl, adminKey, environmentKeys, reviewers, approvals, blockAdminBypass, solo });
   console.log(`
 Plan for ${repo}:`);
   for (const step of steps) console.log(`  - ${step.title}`);
+  if (codeOwnerReview(mode) && githubRepo(remote)?.toLowerCase() === repo.toLowerCase()) {
+    const teammate = reviewers.find((r) => r.toLowerCase() !== me.toLowerCase()) ?? writers.others[0] ?? "teammate";
+    const codeowners = import_node_path5.default.join(".github", "CODEOWNERS");
+    const text2 = (0, import_node_fs2.existsSync)(codeowners) ? (0, import_node_fs2.readFileSync)(codeowners, "utf8") : "";
+    if (codeownersOnlyMe(text2, me)) {
+      console.log(
+        `
+Warning: .github/CODEOWNERS names only you (@${me}) for /.github/, and code owner review will be on, so nobody can approve your workflow changes. Add a teammate to that line (for example /.github/ @${me} @${teammate.replace(/^@/, "")}) and commit it.`
+      );
+    }
+  }
   if (!opts.yes) {
     if (!process.stdin.isTTY) throw new Error("Not asking for confirmation without a terminal. Use --yes.");
     const rl = (0, import_promises5.createInterface)({ input: process.stdin, output: process.stdout });
