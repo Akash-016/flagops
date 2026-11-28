@@ -27192,14 +27192,23 @@ function driftFailedMarkdown(reason) {
   ].join("\n") + "\n";
 }
 
-// src/action.ts
-var input2 = (name) => (process.env[`INPUT_${name}`] ?? "").trim();
-function flag(name, fallback) {
-  const v = input2(name).toLowerCase();
+// src/inputs.ts
+function parseSwitch(name, value, fallback) {
+  const v = value.trim().toLowerCase();
   if (v === "") return fallback;
   if (v === "true") return true;
   if (v === "false") return false;
-  fail(`${name.toLowerCase().replace(/_/g, "-")} must be true or false, got '${input2(name)}'`);
+  throw new Error(`${name} must be true or false, got '${value.trim()}'`);
+}
+
+// src/action.ts
+var input2 = (name) => (process.env[`INPUT_${name}`] ?? "").trim();
+function flag(name, fallback) {
+  try {
+    return parseSwitch(name.toLowerCase().replace(/_/g, "-"), input2(name), fallback);
+  } catch (err) {
+    fail(err.message);
+  }
 }
 function fail(message) {
   console.log(`::error::${message}`);

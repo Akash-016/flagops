@@ -5,17 +5,16 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { driftFailedMarkdown, guardOutput, planFailedMarkdown } from "./diff.js";
+import { parseSwitch } from "./inputs.js";
 
 const input = (name: string) => (process.env[`INPUT_${name}`] ?? "").trim();
 
-// "true" or "false", in any case and with spaces trimmed. Anything else fails, so a typo can
-// never quietly turn a safety check off.
 function flag(name: string, fallback: boolean): boolean {
-  const v = input(name).toLowerCase();
-  if (v === "") return fallback;
-  if (v === "true") return true;
-  if (v === "false") return false;
-  fail(`${name.toLowerCase().replace(/_/g, "-")} must be true or false, got '${input(name)}'`);
+  try {
+    return parseSwitch(name.toLowerCase().replace(/_/g, "-"), input(name), fallback);
+  } catch (err) {
+    fail((err as Error).message);
+  }
 }
 
 function fail(message: string): never {

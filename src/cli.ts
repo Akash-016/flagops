@@ -69,7 +69,8 @@ program
   .option("--non-production <names>", "comma-separated environments applied without approval; every other one waits for a reviewer", "Development, Staging")
   .option("--force", "overwrite workflow files that already exist")
   .option("--branch <name>", "branch that apply runs on (default: the remote's default branch, else main)")
-  .action(async (opts: { dir: string; nonProduction: string; force?: boolean; branch?: string }) => {
+  .option("--reviewer <login>", "teammate who also reviews workflow changes, added to CODEOWNERS (repeat for more)", collect)
+  .action(async (opts: { dir: string; nonProduction: string; force?: boolean; branch?: string; reviewer?: string[] }) => {
     const nonProduction = opts.nonProduction.split(",").map((e) => e.trim()).filter(Boolean);
     if (nonProduction.length === 0) throw new Error("--non-production needs at least one environment name");
     const prodLike = nonProduction.filter(isProduction);
@@ -85,7 +86,7 @@ program
     for (const name of kept) console.log(`  kept  .github/workflows/${name} (already there; --force overwrites it)`);
     const remote = spawnSync("git", ["config", "--get", "remote.origin.url"], { encoding: "utf8" }).stdout ?? "";
     const repo = githubRepo(remote);
-    const files = await writeRepoFiles(".", repo?.split("/")[0]);
+    const files = await writeRepoFiles(".", repo?.split("/")[0], undefined, opts.reviewer ?? []);
     for (const file of files.written) console.log(`  wrote ${file}`);
     for (const note of files.notes) console.log(`\nNote: ${note}`);
     if (kept.length > 0) console.log("\nKept files weren't changed, so they may not match the list below. Run with --force to rewrite them.");
@@ -129,6 +130,7 @@ program
 
     const reviewers = opts.reviewer ?? [];
     const me = realGh(["api", "user", "--jq", ".login"]).stdout.trim();
+    if (!me) throw new Error("Couldn't read your GitHub login (gh api user). Check gh auth status and try again.");
     if (reviewers.length === 0) console.log("Note: no --reviewer given, so production won't wait for an approval.");
     if (reviewers.length === 1 && reviewers[0].toLowerCase() === me.toLowerCase()) {
       console.log("Note: you're the only reviewer, and self-review is blocked, so you can't approve your own production changes. Add a teammate with --reviewer.");

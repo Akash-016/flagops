@@ -65,6 +65,11 @@ describe("setup-github", () => {
     expect(body(prod)).toMatchObject({ reviewers: [{ type: "User", id: 77 }], prevent_self_review: true, deployment_branch_policy: { custom_branch_policies: true } });
     const nonProd = calls.find((c) => c.args[2] === "PUT" && c.args[5] === "repos/o/r/environments/non-production")!;
     expect(body(prod).can_admins_bypass).toBe(false);
+    // Solo: bypass is turned back on explicitly.
+    const solo = fakeGh();
+    runSetup(planSetup(solo.gh, { ...options, blockAdminBypass: false, solo: true }), () => {});
+    const soloProd = solo.calls.find((c) => c.args[2] === "PUT" && c.args[5] === "repos/o/r/environments/production")!;
+    expect(body(soloProd).can_admins_bypass).toBe(true);
     expect(body(nonProd).reviewers).toBeUndefined();
     expect(body(nonProd).can_admins_bypass).toBeUndefined();
     expect(calls.filter((c) => c.args[2] === "POST" && c.args[5].endsWith("/deployment-branch-policies")).map(body)).toEqual([
@@ -139,7 +144,7 @@ describe("setup-github", () => {
     const pr = body(calls.find((c) => c.args[5] === "repos/o/r/rulesets" && c.args[2] === "POST")!).rules[2];
     expect(pr.parameters).toMatchObject({ required_approving_review_count: 0, require_code_owner_review: false });
     const prod = calls.find((c) => c.args[2] === "PUT" && c.args[5] === "repos/o/r/environments/production")!;
-    expect(body(prod).can_admins_bypass).toBeUndefined();
+    expect(body(prod).can_admins_bypass).toBe(true); // solo: bypass stays on, so the owner can always release Production
   });
 
   it("keeps a solo maintainer's explicit --approvals but warns", () => {

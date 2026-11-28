@@ -78,11 +78,13 @@ export function defaultBranch(gh: Gh, repo: string): string {
 }
 
 // An environment limited to deployments from one branch, optionally with required reviewers.
-function environment(gh: Gh, repo: string, name: string, branch: string, reviewerIds: number[], blockAdminBypass = false): void {
+function environment(gh: Gh, repo: string, name: string, branch: string, reviewerIds: number[], blockAdminBypass?: boolean): void {
   const body: Record<string, unknown> = {
     deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
   };
-  if (blockAdminBypass) body.can_admins_bypass = false;
+  // Set it both ways: a solo re-run after an earlier team setup must turn bypass back on, or the
+  // owner (blocked from approving their own deployment) could never release Production.
+  if (blockAdminBypass !== undefined) body.can_admins_bypass = !blockAdminBypass;
   if (reviewerIds.length > 0) {
     body.reviewers = reviewerIds.map((id) => ({ type: "User", id }));
     body.prevent_self_review = true;

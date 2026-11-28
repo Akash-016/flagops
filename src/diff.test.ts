@@ -219,10 +219,10 @@ describe("formatPlanMarkdown", () => {
   });
 
   it("errs towards production for the safety net: prefixes, digits, accents, full-width letters", () => {
-    for (const name of ["Prod2", "ProdEU", "Production1", "prd01", "GoLive", "Produktion", "Producción", "\uff30roduction", "PRD"]) {
+    for (const name of ["Prod2", "ProdEU", "Production1", "prd01", "GoLive", "Live2", "LiveEU", "Produktion", "Producción", "\uff30roduction", "PRD"]) {
       expect(isProduction(name), name).toBe(true);
     }
-    for (const name of ["Product Sandbox", "Products", "Non-Prod", "nonprod", "Preprod", "Pre Production EU", "Development", "QA"]) {
+    for (const name of ["Product Sandbox", "Products", "Non-Prod", "nonprod", "Preprod", "Pre Production EU", "Pre-Live", "NonLive", "Development", "QA"]) {
       expect(isProduction(name), name).toBe(false);
     }
   });

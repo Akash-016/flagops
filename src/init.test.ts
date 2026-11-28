@@ -124,6 +124,12 @@ describe("flagops init", () => {
     }
   });
 
+  it("adds reviewers to CODEOWNERS, so a teammate can approve the owner's workflow changes", async () => {
+    const repo = mkdtempSync(path.join(tmpdir(), "flagops-init-"));
+    await writeRepoFiles(repo, "someone", async () => "User", ["teammate", "someone"]);
+    expect(readFileSync(path.join(repo, ".github", "CODEOWNERS"), "utf8")).toContain("/.github/ @someone @teammate\n");
+  });
+
   it("reads the repository from a git remote and links its settings", () => {
     expect(githubRepo("https://github.com/someone/shop.git")).toBe("someone/shop");
     expect(githubRepo("git@github.com:someone/shop.git")).toBe("someone/shop");

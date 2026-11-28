@@ -31178,12 +31178,12 @@ function archiveConflicts(plans) {
   return [...seen.values()];
 }
 var changesLabel = (n) => `${n} change${n === 1 ? "" : "s"}`;
-var prodWord = (w) => w.startsWith("prod") && !(w.startsWith("product") && !w.startsWith("production")) || /^prd/.test(w) || w === "live" || w === "golive";
+var prodWord = (w) => w.startsWith("prod") && !(w.startsWith("product") && !w.startsWith("production")) || /^prd/.test(w) || w.startsWith("live") || w === "golive";
 function environmentRank(name) {
   const folded = name.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
   const words = folded.split(/[^a-z0-9]+/).filter(Boolean);
   const negated = (i) => i > 0 && ["non", "pre"].includes(words[i - 1]);
-  const inner = (w) => /^(non|pre)(prod|prd)/.test(w);
+  const inner = (w) => /^(non|pre)(prod|prd|live)/.test(w);
   if (words.some((w, i) => prodWord(w) && !negated(i))) return 2;
   if (words.some((w, i) => prodWord(w) && negated(i) || inner(w))) return 1;
   if (/stag|qa|test|uat/.test(words.join(" "))) return 1;
@@ -31820,7 +31820,8 @@ async function githubOwnerType(owner) {
     return void 0;
   }
 }
-async function writeRepoFiles(repoDir, owner, lookupOwnerType = githubOwnerType) {
+async function writeRepoFiles(repoDir, owner, lookupOwnerType = githubOwnerType, reviewers = []) {
+  const extra = reviewers.filter((r) => r.toLowerCase() !== owner?.toLowerCase()).map((r) => ` @${r.replace(/^@/, "")}`).join("");
   const written = [];
   const notes = [];
   const codeowners = import_node_path4.default.join(repoDir, ".github", "CODEOWNERS");
@@ -31831,11 +31832,11 @@ async function writeRepoFiles(repoDir, owner, lookupOwnerType = githubOwnerType)
     if (type === "Organization") {
       body = `${header}# ${owner} is an organization, and GitHub only accepts a team here, not @${owner}.
 # Replace <your-team> with the team that reviews workflow changes, then remove the "# " below.
-# /.github/ @${owner}/<your-team>
+# /.github/ @${owner}/<your-team>${extra}
 `;
       notes.push(`.github/CODEOWNERS: ${owner} is an organization. Put your team's name in place of <your-team> and uncomment the rule.`);
     } else {
-      body = `${header}/.github/ @${owner}
+      body = `${header}/.github/ @${owner}${extra}
 `;
       if (!type) {
         notes.push(
@@ -31937,11 +31938,11 @@ function defaultBranch(gh, repo) {
   if (typeof branch !== "string" || branch === "") throw new SetupError(`GET repos/${repo}: GitHub didn't say which branch is the default`);
   return branch;
 }
-function environment(gh, repo, name, branch, reviewerIds, blockAdminBypass = false) {
+function environment(gh, repo, name, branch, reviewerIds, blockAdminBypass) {
   const body = {
     deployment_branch_policy: { protected_branches: false, custom_branch_policies: true }
   };
-  if (blockAdminBypass) body.can_admins_bypass = false;
+  if (blockAdminBypass !== void 0) body.can_admins_bypass = !blockAdminBypass;
   if (reviewerIds.length > 0) {
     body.reviewers = reviewerIds.map((id) => ({ type: "User", id }));
     body.prevent_self_review = true;
@@ -32094,7 +32095,7 @@ async function resolveProject(fs2, wanted) {
     `Several projects found. Pick one with --project: ${projects.map((p) => `${p.id} (${p.name})`).join(", ")}`
   );
 }
-program2.command("init").description("Add the FlagOps GitHub workflows to this repo and list the setup steps left to do").option("-d, --dir <dir>", "folder for the flag files", "flags").option("--non-production <names>", "comma-separated environments applied without approval; every other one waits for a reviewer", "Development, Staging").option("--force", "overwrite workflow files that already exist").option("--branch <name>", "branch that apply runs on (default: the remote's default branch, else main)").action(async (opts) => {
+program2.command("init").description("Add the FlagOps GitHub workflows to this repo and list the setup steps left to do").option("-d, --dir <dir>", "folder for the flag files", "flags").option("--non-production <names>", "comma-separated environments applied without approval; every other one waits for a reviewer", "Development, Staging").option("--force", "overwrite workflow files that already exist").option("--branch <name>", "branch that apply runs on (default: the remote's default branch, else main)").option("--reviewer <login>", "teammate who also reviews workflow changes, added to CODEOWNERS (repeat for more)", collect).action(async (opts) => {
   const nonProduction = opts.nonProduction.split(",").map((e) => e.trim()).filter(Boolean);
   if (nonProduction.length === 0) throw new Error("--non-production needs at least one environment name");
   const prodLike = nonProduction.filter(isProduction);
@@ -32108,7 +32109,7 @@ program2.command("init").description("Add the FlagOps GitHub workflows to this r
   for (const name of kept) console.log(`  kept  .github/workflows/${name} (already there; --force overwrites it)`);
   const remote = (0, import_node_child_process3.spawnSync)("git", ["config", "--get", "remote.origin.url"], { encoding: "utf8" }).stdout ?? "";
   const repo = githubRepo(remote);
-  const files = await writeRepoFiles(".", repo?.split("/")[0]);
+  const files = await writeRepoFiles(".", repo?.split("/")[0], void 0, opts.reviewer ?? []);
   for (const file2 of files.written) console.log(`  wrote ${file2}`);
   for (const note of files.notes) console.log(`
 Note: ${note}`);
@@ -32141,6 +32142,7 @@ program2.command("setup-github").description("Set up the GitHub side for this re
   }
   const reviewers = opts.reviewer ?? [];
   const me = realGh(["api", "user", "--jq", ".login"]).stdout.trim();
+  if (!me) throw new Error("Couldn't read your GitHub login (gh api user). Check gh auth status and try again.");
   if (reviewers.length === 0) console.log("Note: no --reviewer given, so production won't wait for an approval.");
   if (reviewers.length === 1 && reviewers[0].toLowerCase() === me.toLowerCase()) {
     console.log("Note: you're the only reviewer, and self-review is blocked, so you can't approve your own production changes. Add a teammate with --reviewer.");

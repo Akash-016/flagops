@@ -74,7 +74,9 @@ export async function writeRepoFiles(
   repoDir: string,
   owner: string | undefined,
   lookupOwnerType: (owner: string) => Promise<OwnerType | undefined> = githubOwnerType,
+  reviewers: string[] = [],
 ): Promise<RepoFiles> {
+  const extra = reviewers.filter((r) => r.toLowerCase() !== owner?.toLowerCase()).map((r) => ` @${r.replace(/^@/, "")}`).join("");
   const written: string[] = [];
   const notes: string[] = [];
   const codeowners = path.join(repoDir, ".github", "CODEOWNERS");
@@ -86,10 +88,10 @@ export async function writeRepoFiles(
       body =
         `${header}# ${owner} is an organization, and GitHub only accepts a team here, not @${owner}.\n` +
         `# Replace <your-team> with the team that reviews workflow changes, then remove the "# " below.\n` +
-        `# /.github/ @${owner}/<your-team>\n`;
+        `# /.github/ @${owner}/<your-team>${extra}\n`;
       notes.push(`.github/CODEOWNERS: ${owner} is an organization. Put your team's name in place of <your-team> and uncomment the rule.`);
     } else {
-      body = `${header}/.github/ @${owner}\n`;
+      body = `${header}/.github/ @${owner}${extra}\n`;
       if (!type) {
         notes.push(
           `.github/CODEOWNERS: couldn't check whether ${owner} is a user or an organization, so it names @${owner} as a user. ` +

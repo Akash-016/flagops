@@ -100,7 +100,7 @@ Or do it by hand:
 
 - [ ] **Read-only keys.** In Flagsmith, create a server-side key for each environment (Environment settings → SDK Keys → Server-side). These can read flags but not change them.
 - [ ] **Variable and secret.** Settings → Secrets and variables → Actions: add the variable `FLAGSMITH_API_URL` and the secret `FLAGSMITH_ENVIRONMENT_KEYS` (the server-side keys, separated by spaces). `plan` and `drift` use these.
-- [ ] **Environments.** Settings → Environments: create `non-production` and `production`. For both, set Deployment branches to `main` only and add the environment secret `FLAGSMITH_ADMIN_KEY`. For `production`, also add Required reviewers, turn on Prevent self-review, and turn off Allow administrators to bypass (on by default). Only `apply` uses the admin key. **Check your GitHub plan:** in private repositories, environments (with their secrets and branch limits) need GitHub Pro, Team or Enterprise, and required reviewers need Enterprise. On GitHub Free, use a public repository.
+- [ ] **Environments.** Settings → Environments: create `non-production` and `production`. For both, set Deployment branches to your default branch only and add the environment secret `FLAGSMITH_ADMIN_KEY`. For `production`, also add Required reviewers, turn on Prevent self-review, and turn off Allow administrators to bypass (on by default). Only `apply` uses the admin key. **Check your GitHub plan:** in private repositories, environments (with their secrets and branch limits) need GitHub Pro, Team or Enterprise, and required reviewers need Enterprise. On GitHub Free, use a public repository.
 - [ ] **Ruleset.** Protect the default branch with a ruleset: require a pull request with at least one approval, require review from code owners, and make `validate` a required status check. `flagops init` writes a `CODEOWNERS` line for `/.github/`, so workflow changes (and `CODEOWNERS` itself) need review; in an organization, name a team (`@org/team`). A one-person repository can't approve its own pull requests, so use 0 approvals and no code owner review there (`setup-github` does this).
 - [ ] **Flags in Git.** Run `flagops pull`, commit `flags/`, and open a pull request with one small change to see the plan comment.
 - [ ] Read the [security model](#security-model).
@@ -136,7 +136,7 @@ With read-only keys, segment overrides and their priorities come from the enviro
 | Command | What it does |
 |---|---|
 | `flagops setup-github` | Set the GitHub side through the `gh` CLI: variable, secrets, environments, reviewers, ruleset (`--create-keys`, `--reviewer`, `--approvals`, `--repo`, `--project`, `--yes`) |
-| `flagops init` | Write the four GitHub workflows, `.github/CODEOWNERS` and a `.gitignore` line for `.env`, and list the setup steps left (`--non-production`, `--dir`, `--force`) |
+| `flagops init` | Write the four GitHub workflows, `.github/CODEOWNERS` and a `.gitignore` line for `.env`, and list the setup steps left (`--non-production`, `--branch`, `--reviewer`, `--dir`, `--force`) |
 | `flagops validate` | Check the flag files without connecting to Flagsmith: schema, one file per environment, same flags in every file |
 | `flagops check` | Test the connection and list projects |
 | `flagops pull` | Write each environment's flags to `flags/<environment>.yaml` |
@@ -229,7 +229,7 @@ If Flagsmith holds a flag whose name or value FlagOps can't write back unchanged
 | `apply` | `admin-key` | Applies the YAML. Use two jobs (below) so production waits for approval |
 | `drift` | `environment-keys` | Opens an issue on drift and closes it when Flagsmith matches Git again |
 
-**Apply in two jobs**, as in the [example](examples/workflows/flagops-apply.yml). The first has `environment: non-production`, `environments: Development, Staging` and `allow-production: "false"`, so it refuses anything that looks like production. The second has `environment: production` and `skip-environments: Development, Staging`, so every other environment, including ones you add later, waits for a reviewer. Keep both lists the same (`flagops init --non-production` sets both). All inputs, with defaults, are described in [`action.yml`](action.yml).
+**Apply in two jobs**, as in the [example](examples/workflows/flagops-apply.yml). The first has `environment: non-production`, `environments: Development, Staging` and `allow-production: "false"`, so it refuses anything that looks like production. The second has `environment: production` and `skip-environments: Development, Staging`, so every other environment, including ones you add later, waits for a reviewer. Keep both lists the same (`flagops init --non-production` sets both): an environment skipped by the production job but missing from the non-production list is applied by neither job, and only drift would report it. All inputs, with defaults, are described in [`action.yml`](action.yml).
 
 `plan` and `drift` also accept `admin-key` if you don't set `environment-keys`, but then a pull request workflow holds the admin key.
 
