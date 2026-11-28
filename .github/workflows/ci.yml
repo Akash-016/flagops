@@ -28,13 +28,28 @@ jobs:
           npm run build
           git diff --exit-code dist || (echo "dist/ is out of date: run npm run build and commit it" && exit 1)
 
-  integration:
+  # The round trip against the pinned Flagsmith and an older release. The required check is
+  # the "integration" job below, which passes only if every version here passed.
+  integration-matrix:
+    name: integration (${{ matrix.flagsmith }})
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: write # the Action posts its plan comment on pull requests to this repo
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Only one version posts the plan comment: two runs racing could each find no
+          # comment and both create one.
+          - flagsmith: 2.295.2
+            comment: true
+          - flagsmith: 2.200.0
+            comment: false
     env:
       FLAGSMITH_API_URL: http://localhost:8000/api/v1
+      FLAGSMITH_VERSION: ${{ matrix.flagsmith }} # read by docker-compose.yml
+      POST_COMMENT: ${{ matrix.comment && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
@@ -216,12 +231,17 @@ jobs:
 
           echo "--- a segment renamed in the dashboard: drift (exit 2) in both modes, apply skips that flag and fails with the reason"
           beta=$(curl -sf -H "$auth" "$FLAGSMITH_API_URL/projects/$FLAGSMITH_PROJECT/segments/" | jq -r '.results[] | select(.name=="beta_testers") | .id')
-          curl -sf -X PATCH -H "$auth" -H "Content-Type: application/json" -d '{"name":"beta"}' "$FLAGSMITH_API_URL/projects/$FLAGSMITH_PROJECT/segments/$beta/" > /dev/null
+          rename_segment() { # rename_segment <id> <name>: send the whole segment back, as the dashboard does
+            # (Flagsmith 2.200.0 answers a PATCH with only the name with HTTP 500)
+            curl -sf -H "$auth" "$FLAGSMITH_API_URL/projects/$FLAGSMITH_PROJECT/segments/$1/" | jq --arg n "$2" '.name = $n' \
+              | curl -sf -X PUT -H "$auth" -H "Content-Type: application/json" -d @- "$FLAGSMITH_API_URL/projects/$FLAGSMITH_PROJECT/segments/$1/" > /dev/null
+          }
+          rename_segment "$beta" beta
           $cli drift | tee drift.txt || true
           grep -q "segment renamed or deleted outside Git" drift.txt
           expect_exit 2 $readonly_cli drift
           expect_exit 1 $cli apply --yes
-          curl -sf -X PATCH -H "$auth" -H "Content-Type: application/json" -d '{"name":"beta_testers"}' "$FLAGSMITH_API_URL/projects/$FLAGSMITH_PROJECT/segments/$beta/" > /dev/null
+          rename_segment "$beta" beta_testers
           expect_exit 0 $cli drift
 
           echo "--- pull writes the overrides back"
@@ -254,8 +274,8 @@ jobs:
           environment-keys: ${{ env.CI_ENV_KEYS }}
           dir: ${{ env.CI_FLAGS_DIR }}
           # On a pull request from this repo (not a fork, whose token can't write), post the
-          # real comment, so the comment step is tested end to end.
-          comment: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+          # real comment, so the comment step is tested end to end. Only the 2.295.2 run posts.
+          comment: ${{ env.POST_COMMENT }}
 
       - name: "Action: drift with the admin key"
         id: drift
@@ -294,7 +314,7 @@ jobs:
           node dist/cli.cjs drift --dir "$CI_FLAGS_DIR"
 
       - name: Check the plan comment on the pull request
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        if: env.POST_COMMENT == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
@@ -307,3 +327,17 @@ jobs:
       - name: Flagsmith logs on failure
         if: failure()
         run: docker compose logs --tail 100
+
+  # The required status check. A matrix job's checks are named "integration (<version>)",
+  # so this job keeps the plain name and fails unless every version passed.
+  integration:
+    if: always()
+    needs: integration-matrix
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every Flagsmith version passed
+        env:
+          RESULT: ${{ needs.integration-matrix.result }}
+        run: |
+          echo "integration-matrix: $RESULT"
+          [ "$RESULT" = success ]

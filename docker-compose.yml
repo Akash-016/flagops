@@ -4,7 +4,8 @@
 #
 #   docker compose up -d        then open http://localhost:8000
 #
-# Pinned to the Flagsmith version FlagOps was tested with. Local demo settings only:
+# Pinned to the Flagsmith version FlagOps was tested with; set FLAGSMITH_VERSION to run
+# another (CI also tests an older one). Local demo settings only:
 # change the secrets before exposing this anywhere.
 
 x-flagsmith-env: &flagsmith-env
@@ -37,7 +38,7 @@ services:
       start_period: 20s
 
   migrate-db:
-    image: docker.flagsmith.com/flagsmith/flagsmith:2.295.2
+    image: docker.flagsmith.com/flagsmith/flagsmith:${FLAGSMITH_VERSION:-2.295.2}
     command: [migrate]
     environment:
       <<: *flagsmith-env
@@ -48,7 +49,7 @@ services:
         condition: service_healthy
 
   flagsmith:
-    image: docker.flagsmith.com/flagsmith/flagsmith:2.295.2
+    image: docker.flagsmith.com/flagsmith/flagsmith:${FLAGSMITH_VERSION:-2.295.2}
     restart: unless-stopped
     command: [serve]
     environment:
@@ -60,7 +61,7 @@ services:
         condition: service_completed_successfully
 
   flagsmith-task-processor:
-    image: docker.flagsmith.com/flagsmith/flagsmith:2.295.2
+    image: docker.flagsmith.com/flagsmith/flagsmith:${FLAGSMITH_VERSION:-2.295.2}
     restart: unless-stopped
     command: [run-task-processor]
     environment:
