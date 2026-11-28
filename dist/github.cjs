@@ -27116,8 +27116,9 @@ var overrideSchema = external_exports.strictObject({
 var roundPercent = (n) => Math.round(n * 1e6) / 1e6;
 var percent = external_exports.number({ error: "expected a percentage from 0 to 100" }).min(0, "percentages can't be below 0").max(100, "percentages can't be above 100");
 var variantsSchema = external_exports.preprocess((v) => v === null ? {} : v, external_exports.record(external_exports.string(), percent)).superRefine((variants, ctx) => {
-  const total = Object.values(variants).reduce((a, b) => a + b, 0);
-  if (total > 100 + 1e-9) ctx.addIssue({ code: "custom", message: `percentages add up to ${roundPercent(total)}; at most 100 allowed` });
+  const steps = Object.values(variants).reduce((a, b) => a + Math.round(b * 1e10), 0);
+  const total = steps / 1e10;
+  if (steps > 100 * 1e10) ctx.addIssue({ code: "custom", message: `percentages add up to ${roundPercent(total) > 100 ? roundPercent(total) : total}; at most 100 allowed` });
 });
 var flagSchema = external_exports.strictObject({
   archived: external_exports.literal(true).optional(),

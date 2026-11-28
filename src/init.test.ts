@@ -178,6 +178,8 @@ describe("init's default non-production list", () => {
     expect(defaultNonProduction(["Staging", "prod-eu", "Dev", "Preprod", "Live"])).toEqual(["Dev", "Preprod", "Staging"]);
     expect(defaultNonProduction(["Production", "prod-eu"])).toEqual([]);
     expect(defaultNonProduction([])).toEqual([]);
+    // Unusual names are left to the job with approval, never guessed into the one without.
+    expect(defaultNonProduction(["Development", "Staging", "EUProd", "AppProd", "Main", "Customer", "Release", "本番", "Prοd", "Production", "Sandbox", "UAT-2", "Integration", "Non-Live"])).toEqual(["Development", "Integration", "Sandbox", "Non-Live", "Staging", "UAT-2"]);
   });
 
   const folder = (files: Record<string, string>) => {
@@ -207,7 +209,7 @@ flags:
     expect(empty.list).toEqual(["Development", "Staging"]);
     const allProd = await pickNonProduction(folder({ "production.yaml": env("Production") }));
     expect(allProd.list).toEqual(["Development", "Staging"]);
-    expect(allProd.note).toContain("looks like production");
+    expect(allProd.note).toContain("is clearly non-production");
   });
 
   it("doesn't crash on broken flag files", async () => {

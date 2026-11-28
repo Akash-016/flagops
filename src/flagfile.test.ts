@@ -164,6 +164,8 @@ flags:
       expect(parse("      green: -1\n")).toThrow(/below 0/);
       expect(parse("      green: 60\n      red: 41\n")).toThrow(/flags\.a\.variants: percentages add up to 101; at most 100/);
       expect(parse("      green: 60\n      red: 40\n")).not.toThrow();
+      expect(parse("      green: 33.3\n      red: 33.3\n      blue: 33.4\n")).not.toThrow(); // float noise
+      expect(parse("      green: 50\n      red: 50.0000000005\n")).toThrow(/add up to 100.0000000005/); // Flagsmith rejects it
       expect(parse('      green: "30"\n')).toThrow(/expected a percentage/);
       expect(parse("      green: .nan\n")).toThrow();
     });

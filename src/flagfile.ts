@@ -57,9 +57,11 @@ const percent = z
 const variantsSchema = z
   .preprocess((v) => (v === null ? {} : v), z.record(z.string(), percent))
   .superRefine((variants, ctx) => {
-    const total = Object.values(variants).reduce((a, b) => a + b, 0);
-    // A small allowance, so 33.3 + 33.3 + 33.4 counts as 100.
-    if (total > 100 + 1e-9) ctx.addIssue({ code: "custom", message: `percentages add up to ${roundPercent(total)}; at most 100 allowed` });
+    // Added in whole steps of 1e-10, so floating-point noise (33.3 + 33.3 + 33.4) counts as 100
+    // but a real excess (50 + 50.0000000005), which Flagsmith rejects, doesn't.
+    const steps = Object.values(variants).reduce((a, b) => a + Math.round(b * 1e10), 0);
+    const total = steps / 1e10;
+    if (steps > 100 * 1e10) ctx.addIssue({ code: "custom", message: `percentages add up to ${roundPercent(total) > 100 ? roundPercent(total) : total}; at most 100 allowed` });
   });
 
 const flagSchema = z

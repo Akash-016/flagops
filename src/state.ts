@@ -4,7 +4,7 @@ import { lstat, readdir, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { parseFlagFile, type FlagFile } from "./flagfile.js";
 import { fromTyped, readEnvironmentDocument, type Environment, type EnvironmentDocument, type Feature, type FlagsmithClient, type FlagValue } from "./flagsmith.js";
-import { diffEnvironment, sortByEnvironment, variantProblems, type EnvironmentPlan, type LiveFlag, type LiveFlags, type LiveOverride } from "./diff.js";
+import { diffEnvironment, sortByEnvironment, variantIssues, type EnvironmentPlan, type LiveFlag, type LiveFlags, type LiveOverride } from "./diff.js";
 import { checkSameFlags, type NamedFlagFile } from "./validate.js";
 
 // Reads every flag file and runs all offline checks: schema, one file per environment,
@@ -320,9 +320,14 @@ export async function buildPlans(
       continue;
     }
     const live = await source.readLive(env);
-    variantNames.push(...variantProblems(file, live));
+    const issues = variantIssues(file, live);
+    const planned = diffEnvironment(file, live, archived, segmentCount);
+    // Drift reports options renamed or deleted in the dashboard as drift, with everything else.
+    // Plan and apply stop on them.
+    if (missingFiles) planned.changes.push(...issues.map((i) => ({ kind: "badvariants" as const, flag: i.flag, message: i.message })));
+    else variantNames.push(...issues.map((i) => i.message));
     plans.push({
-      ...diffEnvironment(file, live, archived, segmentCount),
+      ...planned,
       env,
       multivariate: new Set([...live].filter(([name, l]) => l.multivariate && !(Object.hasOwn(file.flags, name) && file.flags[name].variants)).map(([name]) => name)),
       featureIds: new Map([...live].flatMap(([name, l]) => (l.featureId === undefined ? [] : [[name, l.featureId] as [string, number]]))),

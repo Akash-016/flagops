@@ -393,6 +393,23 @@ describe("variant weights", () => {
     expect(diffEnvironment(file, live).changes).toEqual([]);
   });
 
+  it("with read-only keys, flags an option name Flagsmith doesn't list instead of passing it quietly", () => {
+    const live = mvLive(opts([["green", 30], ["red", 20]]), { variantsPartial: true });
+    const plan = diffEnvironment(want({ green: 30, red: 20, nosuch: 10 }), live);
+    expect(plan.changes[0]).toMatchObject({ kind: "variants", unseen: ["nosuch"] });
+    expect(formatPlan([plan])).toContain("Flagsmith doesn't list nosuch in this environment: check the spelling; apply stops, changing nothing, if there is no such option");
+    expect(formatPlanMarkdown([plan])).toContain("Flagsmith doesn't list <code>nosuch</code>");
+    expect(formatDrift([plan])).toContain("or no option nosuch in Flagsmith");
+  });
+
+  it("drift reports options renamed in Flagsmith as drift, next to other changes", () => {
+    const plan = { environment: "Production", changes: [{ kind: "badvariants" as const, flag: "btn", message: '"btn" in Production: no option "blue" in Flagsmith' }] };
+    expect(formatDrift([plan])).toContain("variant options changed outside Git");
+    expect(formatDriftMarkdown([plan])).toContain("variant options changed outside Git");
+    expect(formatPlan([plan])).toContain('  ! "btn" in Production: no option "blue" in Flagsmith');
+    expect(countActions([plan])).toBe(0);
+  });
+
   it("reports variants for a flag that isn't multivariate, isn't in Flagsmith, or whose options can't be named", () => {
     expect(variantProblems(want({ green: 1 }), mvLive(undefined))[0]).toContain("it has no options (not multivariate)");
     expect(variantProblems(want({ green: 1 }), new Map())[0]).toContain("isn't in Flagsmith and FlagOps can't create its options");

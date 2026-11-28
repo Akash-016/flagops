@@ -51,7 +51,9 @@ export type Change =
   // A segment override to add (before null), change, or remove (after null).
   | { kind: "override"; flag: string; segment: string; before: FlagSetting | null; after: FlagSetting | null; live?: LiveOverride }
   // A multivariate flag's variant weights (option value -> percent, every option).
-  | { kind: "variants"; flag: string; before: Record<string, number>; after: Record<string, number>; stateId: number; live: LiveVariant[] }
+  | { kind: "variants"; flag: string; before: Record<string, number>; after: Record<string, number>; stateId: number; live: LiveVariant[]; unseen?: string[] }
+  // drift only: YAML variants that no longer match Flagsmith's options (renamed in the dashboard)
+  | { kind: "badvariants"; flag: string; message: string }
   // The order of a flag's segment overrides (first match wins).
   | { kind: "order"; flag: string; before: string[]; after: string[] }
   // YAML gives the flag an override for a segment name that matches no segment in Flagsmith
@@ -115,25 +117,30 @@ function diffVariants(flag: string, wanted: Record<string, number>, current: Liv
   const before = Object.fromEntries(keys.map((k) => [k, live.find((v) => v.key === k)?.percent ?? 0]));
   const after = Object.fromEntries(keys.map((k) => [k, Object.hasOwn(wanted, k) ? wanted[k] : 0]));
   if (keys.every((k) => before[k] === after[k])) return [];
-  return [{ kind: "variants", flag, before, after, stateId: current.stateId, live }];
+  return [{ kind: "variants", flag, before, after, stateId: current.stateId, live, ...(unseen.length > 0 ? { unseen } : {}) }];
 }
 
 // YAML variants that can't be matched to Flagsmith's options. FlagOps doesn't create or delete
 // options (they belong to the whole project), so these stop plan, drift and apply.
 export function variantProblems(wanted: FlagFile, live: LiveFlags): string[] {
-  const problems: string[] = [];
+  return variantIssues(wanted, live).map((i) => i.message);
+}
+
+export function variantIssues(wanted: FlagFile, live: LiveFlags): { flag: string; message: string }[] {
+  const problems: { flag: string; message: string }[] = [];
+  const push = (flag: string, message: string) => problems.push({ flag, message });
   const where = (flag: string) => `"${flag}" in ${wanted.environment}`;
   for (const [flag, entry] of Object.entries(wanted.flags)) {
     if (!entry.variants) continue;
     const names = Object.keys(entry.variants);
     const current = live.get(flag);
     if (current?.variantProblem) {
-      problems.push(`${where(flag)}: FlagOps can't manage its variant weights: ${current.variantProblem}. Remove "variants" from it in every flag file, or fix the options in Flagsmith.`);
+      push(flag, `${where(flag)}: FlagOps can't manage its variant weights: ${current.variantProblem}. Remove "variants" from it in every flag file, or fix the options in Flagsmith.`);
       continue;
     }
     if (names.length === 0) continue; // no weights wanted: fine for any flag
     if (!current) {
-      problems.push(`${where(flag)}: lists variants, but the flag isn't in Flagsmith and FlagOps can't create its options. Create the flag and its options in Flagsmith, or remove "variants".`);
+      push(flag, `${where(flag)}: lists variants, but the flag isn't in Flagsmith and FlagOps can't create its options. Create the flag and its options in Flagsmith, or remove "variants".`);
       continue;
     }
     const options = current.variants ?? [];
@@ -142,7 +149,8 @@ export function variantProblems(wanted: FlagFile, live: LiveFlags): string[] {
     // apply checks with the admin key.
     if (unknown.length === 0 || current.variantsPartial) continue;
     const has = options.length === 0 ? "it has no options (not multivariate)" : `it has: ${options.map((o) => JSON.stringify(o.key)).join(", ")}`;
-    problems.push(
+    push(
+      flag,
       `${where(flag)}: no option ${unknown.map((n) => JSON.stringify(n)).join(", ")} in Flagsmith (${has}). FlagOps doesn't create options; add them in Flagsmith or fix the names in YAML.`,
     );
   }
@@ -348,10 +356,19 @@ function describe(change: Change): string {
     case "segment":
       return `  ! ${flag} [segment ${safe(change.segment)}]: ${change.found === 0 ? "no such segment in Flagsmith" : `${change.found} segments have this name`} (apply leaves this flag's overrides alone)`;
     case "variants":
-      return `  ~ ${flag}: variants ${changedOptions(change).map((k) => `${safe(k)} ${pct(change.before[k])} -> ${pct(change.after[k])}`).join(", ")}`;
+      return `  ~ ${flag}: variants ${changedOptions(change).map((k) => `${safe(k)} ${pct(change.before[k])} -> ${pct(change.after[k])}`).join(", ")}${unseenNote(change.unseen, safe)}`;
+    case "badvariants":
+      return `  ! ${safe(change.message)}`;
     case "order":
       return `  ~ ${flag}: segment order ${change.before.map(safe).join(", ")} -> ${change.after.map(safe).join(", ")}`;
   }
+}
+
+// With read-only keys, an option name the environment document doesn't list may be a typo or a
+// renamed option. Only the admin key can tell, so the plan says apply will check.
+function unseenNote(unseen: string[] | undefined, show: (s: string) => string): string {
+  if (!unseen || unseen.length === 0) return "";
+  return ` (Flagsmith doesn't list ${unseen.map(show).join(", ")} in this environment: check the spelling; apply stops, changing nothing, if there is no such option)`;
 }
 
 // Hidden marker so the GitHub Action can find and update its own comment instead of adding a new one.
@@ -419,8 +436,10 @@ function planRow(c: Change): string {
     case "variants": {
       const keys = changedOptions(c);
       const list = (r: Record<string, number>) => keys.map((k) => `${code(k)} ${text(pct(r[k]))}`).join(", ");
-      return `| ~ | ${code(c.flag)} variants | ${list(c.before)} | **${list(c.after)}** |`;
+      return `| ~ | ${code(c.flag)} variants | ${list(c.before)} | **${list(c.after)}**${unseenNote(c.unseen, code)} |`;
     }
+    case "badvariants":
+      return `| ! | ${code(c.flag)} variants | options changed in Flagsmith | ${text(c.message)} |`;
     case "order": {
       return `| ~ | ${code(c.flag)} segment order | ${c.before.map(code).join(", ")} | **${c.after.map(code).join(", ")}** |`;
     }
@@ -502,8 +521,10 @@ function describeDrift(c: Change, environment = ""): { git: string; live: string
     case "variants": {
       const keys = changedOptions(c);
       const list = (r: Record<string, number>) => keys.map((k) => `${code(k)} ${text(pct(r[k]))}`).join(", ");
-      return { git: `variants ${list(c.after)}`, live: `variants ${list(c.before)}`, what: "variant weights changed outside Git" };
+      return { git: `variants ${list(c.after)}`, live: `variants ${list(c.before)}`, what: c.unseen ? `variant weights changed outside Git, or no option ${c.unseen.map(code).join(", ")} in Flagsmith` : "variant weights changed outside Git" };
     }
+    case "badvariants":
+      return { git: "variants", live: text(c.message), what: "variant options changed outside Git" };
     case "order":
       return { git: `segments ${c.after.map(code).join(", ")}`, live: `segments ${c.before.map(code).join(", ")}`, what: "segment order changed outside Git" };
     case "environment":

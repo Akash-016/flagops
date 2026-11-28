@@ -30915,8 +30915,9 @@ var overrideSchema = external_exports.strictObject({
 var roundPercent = (n) => Math.round(n * 1e6) / 1e6;
 var percent = external_exports.number({ error: "expected a percentage from 0 to 100" }).min(0, "percentages can't be below 0").max(100, "percentages can't be above 100");
 var variantsSchema = external_exports.preprocess((v) => v === null ? {} : v, external_exports.record(external_exports.string(), percent)).superRefine((variants, ctx) => {
-  const total = Object.values(variants).reduce((a, b) => a + b, 0);
-  if (total > 100 + 1e-9) ctx.addIssue({ code: "custom", message: `percentages add up to ${roundPercent(total)}; at most 100 allowed` });
+  const steps = Object.values(variants).reduce((a, b) => a + Math.round(b * 1e10), 0);
+  const total = steps / 1e10;
+  if (steps > 100 * 1e10) ctx.addIssue({ code: "custom", message: `percentages add up to ${roundPercent(total) > 100 ? roundPercent(total) : total}; at most 100 allowed` });
 });
 var flagSchema = external_exports.strictObject({
   archived: external_exports.literal(true).optional(),
@@ -31164,29 +31165,31 @@ function diffVariants(flag, wanted, current) {
   const before = Object.fromEntries(keys.map((k) => [k, live.find((v) => v.key === k)?.percent ?? 0]));
   const after = Object.fromEntries(keys.map((k) => [k, Object.hasOwn(wanted, k) ? wanted[k] : 0]));
   if (keys.every((k) => before[k] === after[k])) return [];
-  return [{ kind: "variants", flag, before, after, stateId: current.stateId, live }];
+  return [{ kind: "variants", flag, before, after, stateId: current.stateId, live, ...unseen.length > 0 ? { unseen } : {} }];
 }
-function variantProblems(wanted, live) {
+function variantIssues(wanted, live) {
   const problems = [];
+  const push = (flag, message) => problems.push({ flag, message });
   const where = (flag) => `"${flag}" in ${wanted.environment}`;
   for (const [flag, entry] of Object.entries(wanted.flags)) {
     if (!entry.variants) continue;
     const names = Object.keys(entry.variants);
     const current = live.get(flag);
     if (current?.variantProblem) {
-      problems.push(`${where(flag)}: FlagOps can't manage its variant weights: ${current.variantProblem}. Remove "variants" from it in every flag file, or fix the options in Flagsmith.`);
+      push(flag, `${where(flag)}: FlagOps can't manage its variant weights: ${current.variantProblem}. Remove "variants" from it in every flag file, or fix the options in Flagsmith.`);
       continue;
     }
     if (names.length === 0) continue;
     if (!current) {
-      problems.push(`${where(flag)}: lists variants, but the flag isn't in Flagsmith and FlagOps can't create its options. Create the flag and its options in Flagsmith, or remove "variants".`);
+      push(flag, `${where(flag)}: lists variants, but the flag isn't in Flagsmith and FlagOps can't create its options. Create the flag and its options in Flagsmith, or remove "variants".`);
       continue;
     }
     const options = current.variants ?? [];
     const unknown2 = names.filter((n) => !options.some((o) => o.key === n));
     if (unknown2.length === 0 || current.variantsPartial) continue;
     const has = options.length === 0 ? "it has no options (not multivariate)" : `it has: ${options.map((o) => JSON.stringify(o.key)).join(", ")}`;
-    problems.push(
+    push(
+      flag,
       `${where(flag)}: no option ${unknown2.map((n) => JSON.stringify(n)).join(", ")} in Flagsmith (${has}). FlagOps doesn't create options; add them in Flagsmith or fix the names in YAML.`
     );
   }
@@ -31324,10 +31327,16 @@ function describe3(change) {
     case "segment":
       return `  ! ${flag} [segment ${safe(change.segment)}]: ${change.found === 0 ? "no such segment in Flagsmith" : `${change.found} segments have this name`} (apply leaves this flag's overrides alone)`;
     case "variants":
-      return `  ~ ${flag}: variants ${changedOptions(change).map((k) => `${safe(k)} ${pct(change.before[k])} -> ${pct(change.after[k])}`).join(", ")}`;
+      return `  ~ ${flag}: variants ${changedOptions(change).map((k) => `${safe(k)} ${pct(change.before[k])} -> ${pct(change.after[k])}`).join(", ")}${unseenNote(change.unseen, safe)}`;
+    case "badvariants":
+      return `  ! ${safe(change.message)}`;
     case "order":
       return `  ~ ${flag}: segment order ${change.before.map(safe).join(", ")} -> ${change.after.map(safe).join(", ")}`;
   }
+}
+function unseenNote(unseen, show2) {
+  if (!unseen || unseen.length === 0) return "";
+  return ` (Flagsmith doesn't list ${unseen.map(show2).join(", ")} in this environment: check the spelling; apply stops, changing nothing, if there is no such option)`;
 }
 var COMMENT_MARKER = "<!-- flagops-plan -->";
 function text(s) {
@@ -31378,8 +31387,10 @@ function planRow(c) {
     case "variants": {
       const keys = changedOptions(c);
       const list = (r) => keys.map((k) => `${code(k)} ${text(pct(r[k]))}`).join(", ");
-      return `| ~ | ${code(c.flag)} variants | ${list(c.before)} | **${list(c.after)}** |`;
+      return `| ~ | ${code(c.flag)} variants | ${list(c.before)} | **${list(c.after)}**${unseenNote(c.unseen, code)} |`;
     }
+    case "badvariants":
+      return `| ! | ${code(c.flag)} variants | options changed in Flagsmith | ${text(c.message)} |`;
     case "order": {
       return `| ~ | ${code(c.flag)} segment order | ${c.before.map(code).join(", ")} | **${c.after.map(code).join(", ")}** |`;
     }
@@ -31443,8 +31454,10 @@ function describeDrift(c, environment2 = "") {
     case "variants": {
       const keys = changedOptions(c);
       const list = (r) => keys.map((k) => `${code(k)} ${text(pct(r[k]))}`).join(", ");
-      return { git: `variants ${list(c.after)}`, live: `variants ${list(c.before)}`, what: "variant weights changed outside Git" };
+      return { git: `variants ${list(c.after)}`, live: `variants ${list(c.before)}`, what: c.unseen ? `variant weights changed outside Git, or no option ${c.unseen.map(code).join(", ")} in Flagsmith` : "variant weights changed outside Git" };
     }
+    case "badvariants":
+      return { git: "variants", live: text(c.message), what: "variant options changed outside Git" };
     case "order":
       return { git: `segments ${c.after.map(code).join(", ")}`, live: `segments ${c.before.map(code).join(", ")}`, what: "segment order changed outside Git" };
     case "environment":
@@ -31880,9 +31893,12 @@ async function buildPlans(source, dir, onlyEnvs, skipEnvs, missingFiles = false)
       continue;
     }
     const live = await source.readLive(env);
-    variantNames.push(...variantProblems(file2, live));
+    const issues = variantIssues(file2, live);
+    const planned = diffEnvironment(file2, live, archived, segmentCount);
+    if (missingFiles) planned.changes.push(...issues.map((i) => ({ kind: "badvariants", flag: i.flag, message: i.message })));
+    else variantNames.push(...issues.map((i) => i.message));
     plans.push({
-      ...diffEnvironment(file2, live, archived, segmentCount),
+      ...planned,
       env,
       multivariate: new Set([...live].filter(([name, l]) => l.multivariate && !(Object.hasOwn(file2.flags, name) && file2.flags[name].variants)).map(([name]) => name)),
       featureIds: new Map([...live].flatMap(([name, l]) => l.featureId === void 0 ? [] : [[name, l.featureId]])),
@@ -32019,8 +32035,15 @@ var import_promises3 = require("node:fs/promises");
 var import_node_path4 = __toESM(require("node:path"), 1);
 var WORKFLOWS = ["flagops-validate.yml", "flagops-plan.yml", "flagops-apply.yml", "flagops-drift.yml"];
 var DEFAULT_NON_PRODUCTION = ["Development", "Staging"];
+var NON_PROD_WORD = /^(dev|local|sandbox|test|qa|uat|stag|int|demo|preview|nonprod|preprod)/;
+function looksNonProduction(name) {
+  if (isProduction(name)) return false;
+  const folded = name.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const words = folded.split(/[^a-z0-9]+/).filter(Boolean);
+  return words.some((w) => NON_PROD_WORD.test(w)) || /\b(non|pre)[^a-z0-9]*(prod|prd|live)/.test(folded);
+}
 function defaultNonProduction(envNames) {
-  return sortByEnvironment(envNames.filter((name) => !isProduction(name)).map((environment2) => ({ environment: environment2 }))).map((e) => e.environment);
+  return sortByEnvironment(envNames.filter(looksNonProduction).map((environment2) => ({ environment: environment2 }))).map((e) => e.environment);
 }
 async function pickNonProduction(dir, read = readFlagFiles) {
   const fallback = (why) => ({
@@ -32041,9 +32064,12 @@ async function pickNonProduction(dir, read = readFlagFiles) {
     const first = (err instanceof Error ? err.message : String(err)).split("\n")[0];
     return fallback(`couldn't read the flag files in ${dir}/: ${first}`);
   }
-  const list = defaultNonProduction(files.map((f) => f.environment));
-  if (list.length === 0) return fallback(`every flag file in ${dir}/ looks like production`);
-  return { list, note: `Non-production list from ${dir}/: ${list.join(", ")}` };
+  const envNames = files.map((f) => f.environment);
+  const list = defaultNonProduction(envNames);
+  const left = envNames.filter((n) => !list.includes(n) && !isProduction(n));
+  const leftNote = left.length > 0 ? `. Left to the job that waits for approval: ${left.join(", ")}. Pass --non-production to choose yourself` : "";
+  if (list.length === 0) return fallback(`no flag file in ${dir}/ is clearly non-production${leftNote}`);
+  return { list, note: `Non-production list from ${dir}/: ${list.join(", ")}${leftNote}` };
 }
 var YAML_WORDS = /^(null|true|false|yes|no|on|off|y|n|~)$/i;
 var yamlValue = (s) => /^[A-Za-z][A-Za-z0-9_.-]*$/.test(s) && !YAML_WORDS.test(s) ? s : JSON.stringify(s);

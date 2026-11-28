@@ -38,6 +38,22 @@ describe("latest-only", () => {
     expect(calls[2]).toEqual(["diff", "--quiet", SHA, "FETCH_HEAD", "--", "flags"]);
   });
 
+  it("uses the exact ref, not another branch whose name ends in it", () => {
+    // ls-remote sorts "a/refs/heads/main" first and would hand back its (old) commit.
+    const { git, calls } = fakeGit({
+      "ls-remote": { status: 0, stdout: `${SHA}	refs/heads/a/refs/heads/main
+${TIP}	${REF}
+` },
+      fetch: { status: 0 },
+      diff: { status: 1 },
+    });
+    expect(checkLatestOnly(REF, SHA, "flags", git).ok).toBe(false);
+    expect(calls[1]).toContain(TIP);
+    const only = fakeGit({ "ls-remote": { status: 0, stdout: `${SHA}	refs/heads/a/refs/heads/main
+` } });
+    expect(checkLatestOnly(REF, SHA, "flags", only.git).ok).toBe(false); // the branch itself is gone
+  });
+
   it("refuses when the flag files changed on the branch since, and points to Run workflow", () => {
     const { git } = fakeGit({
       "ls-remote": { status: 0, stdout: `${TIP}\t${REF}\n` },

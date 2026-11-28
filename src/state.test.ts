@@ -352,7 +352,15 @@ describe("missing flag files in drift", () => {
       archived: async () => [],
       segmentNames: async () => [],
     };
-    await expect(buildPlans(s, dir, undefined, undefined, true)).rejects.toThrow('no option "purple" in Flagsmith');
+    // Drift reports it as drift (an option renamed in the dashboard), next to the missing file.
+    const bad = await buildPlans(s, dir, undefined, undefined, true);
+    expect(bad.map((p) => [p.environment, p.changes.map((c) => c.kind)])).toEqual([
+      ["Stage", ["nofile"]],
+      ["Production", ["badvariants"]],
+    ]);
+    expect(countDrift(bad)).toBe(2);
+    // Plan and apply still stop on it.
+    await expect(buildPlans(s, dir)).rejects.toThrow('no option "purple" in Flagsmith');
     // With a known option, both the weight change and the missing file are reported.
     await writeFile(path.join(dir, "production.yaml"), "environment: Production\nflags:\n  btn:\n    enabled: true\n    value: blue\n    variants:\n      green: 40\n");
     const plans = await buildPlans(s, dir, undefined, undefined, true);

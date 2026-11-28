@@ -21,7 +21,12 @@ export function checkLatestOnly(ref: string, sha: string, dir: string, git: GitR
   if (!ref.startsWith("refs/heads/") || !sha) return { ok: true };
   const branch = ref.slice("refs/heads/".length);
   const r = git(["ls-remote", "origin", ref]);
-  const tip = (r.stdout ?? "").split(/\s/)[0];
+  // ls-remote matches any ref that ends with this one ("a/refs/heads/main" too): take the exact line.
+  const tip =
+    (r.stdout ?? "")
+      .split("\n")
+      .map((line) => line.trim().split(/\s+/))
+      .find((f) => f[1] === ref)?.[0] ?? "";
   if (r.status !== 0 || !tip) {
     // A failed ls-remote, or a branch that no longer exists: don't guess.
     return { ok: false, message: `Couldn't check ${branch} for newer flag files (is the repository checked out, and does the branch still exist?). Set latest-only: false to skip this check.` };
