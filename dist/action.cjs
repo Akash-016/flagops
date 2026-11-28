@@ -27172,7 +27172,7 @@ function planFailedMarkdown(reason) {
     "",
     "The plan for the latest commit couldn't be made, so an earlier plan on this pull request may be out of date:",
     "",
-    "<pre>" + text(reason.split("\n")[0].slice(0, 200)) + "</pre>",
+    "<pre>" + text(reason.split("\n")[0].slice(0, 500)) + "</pre>",
     "",
     "The full message is in the run log. Fix the cause and push again."
   ].join("\n") + "\n";
@@ -27215,13 +27215,14 @@ function fail(message) {
   process.exit(1);
 }
 var command = input2("COMMAND");
+var nonProduction = input2("NON_PRODUCTION") ? [`--non-production=${input2("NON_PRODUCTION")}`] : [];
 if (!["validate", "plan", "apply", "drift"].includes(command)) {
   fail(`command must be validate, plan, apply or drift, got '${command}'`);
 }
 var actionRoot = process.env.GITHUB_ACTION_PATH ?? import_node_path.default.resolve(import_node_path.default.dirname(process.argv[1]), "..");
 var cli = import_node_path.default.join(actionRoot, "dist", "cli.cjs");
 if (command === "validate") {
-  const r = (0, import_node_child_process.spawnSync)(process.execPath, [cli, "validate", "--dir", input2("DIR") || "flags"], { stdio: "inherit" });
+  const r = (0, import_node_child_process.spawnSync)(process.execPath, [cli, "validate", "--dir", input2("DIR") || "flags", ...nonProduction], { stdio: "inherit" });
   process.exit(r.status ?? 1);
 }
 var hasEnvKeys = Boolean(process.env.FLAGSMITH_ENVIRONMENT_KEYS?.trim());
@@ -27273,6 +27274,7 @@ for (const env of input2("SKIP_ENVIRONMENTS").split(",").map((e) => e.trim()).fi
   args.push("--skip-env", env);
 }
 if (command === "apply" && !allowProduction) args.push("--no-production");
+if (command === "plan") args.push(...nonProduction);
 var runnerTemp = process.env.RUNNER_TEMP ?? ".";
 var reportFile = import_node_path.default.join(runnerTemp, `flagops-${command}.md`);
 var extra = command === "apply" ? ["--yes"] : ["--format", "markdown", "--out", reportFile];

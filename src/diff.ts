@@ -37,7 +37,10 @@ export type Change =
   | { kind: "segment"; flag: string; segment: string; found: number }
   // The flag file names an environment Flagsmith doesn't have (renamed or deleted there).
   // flag is "" so it sorts first; apply stops before changing anything while this is so.
-  | { kind: "environment"; flag: ""; known: string[] };
+  | { kind: "environment"; flag: ""; known: string[] }
+  // Flagsmith has this environment but no flag file describes it (added or renamed there).
+  // Only drift reports it, and only when it looks at the whole project.
+  | { kind: "nofile"; flag: "" };
 
 export interface EnvironmentPlan {
   environment: string;
@@ -186,6 +189,12 @@ function environmentRank(name: string): number {
 // Production-like names ("Production", "prod-eu", "live") get the warning and the reviewer note.
 export const isProduction = (name: string) => environmentRank(name) === 2;
 
+// Whether apply waits for a reviewer before changing this environment. Given the non-production
+// list (the apply workflow applies those without approval and every other one after approval),
+// the list decides. Without it, the name does.
+export const waitsForApproval = (name: string, nonProduction?: string[]) =>
+  nonProduction ? !nonProduction.some((n) => n.toLowerCase() === name.toLowerCase()) : isProduction(name);
+
 // For reading: production first, then staging, then development, each group alphabetical.
 // A comment cut at GitHub's size limit then loses the least important rows.
 function productionFirst<T extends { environment: string }>(plans: T[]): T[] {
@@ -256,6 +265,8 @@ function describe(change: Change): string {
     }
     case "environment":
       return `  ! no such environment in Flagsmith (renamed or deleted?); it has: ${change.known.map(safe).join(", ")}`;
+    case "nofile":
+      return `  ! no flag file for this environment (run flagops pull, or leave it unmanaged with --skip-env, Action input skip-environments)`;
     case "segment":
       return `  ! ${flag} [segment ${safe(change.segment)}]: ${change.found === 0 ? "no such segment in Flagsmith" : `${change.found} segments have this name`} (apply leaves this flag's overrides alone)`;
     case "order":
@@ -330,6 +341,8 @@ function planRow(c: Change): string {
     }
     case "environment":
       return `| ! | (environment) | no such environment in Flagsmith | apply stops until the file or Flagsmith is fixed |`;
+    case "nofile":
+      return `| ! | (environment) | no flag file | run flagops pull to add one, or leave it unmanaged with <code>--skip-env</code> (Action input <code>skip-environments</code>) |`;
     case "segment":
       return `| ! | ${code(c.flag)} for segment ${code(c.segment)} | ${c.found === 0 ? "no such segment in Flagsmith" : `${c.found} segments with this name`} | apply leaves this flag's overrides alone until fixed |`;
   }
@@ -341,7 +354,8 @@ export function multivariateNote(flags: string[]): string {
 }
 
 // notes: extra lines under the headline (Markdown), such as what a read-only plan can't check.
-export function formatPlanMarkdown(plans: EnvironmentPlan[], refs?: Map<string, Reference[]>, notes: string[] = []): string {
+// nonProduction: the apply workflow's non-production list; see waitsForApproval.
+export function formatPlanMarkdown(plans: EnvironmentPlan[], refs?: Map<string, Reference[]>, notes: string[] = [], nonProduction?: string[]): string {
   const actions = countActions(plans);
   const lines: string[] = [COMMENT_MARKER, "## FlagOps plan", ""];
   lines.push(actions === 0 ? "No flag changes." : `**${changesLabel(actions)}** will be applied when this is merged.`);
@@ -357,8 +371,8 @@ export function formatPlanMarkdown(plans: EnvironmentPlan[], refs?: Map<string, 
     if (p.changes.length === 0) continue;
     const isProd = isProduction(p.environment);
     lines.push("", `### ${code(p.environment)}${isProd ? " (production)" : ""}`, "");
-    if (isProd && p.changes.some(isAction)) {
-      lines.push("> [!WARNING]", "> Changes production. A reviewer must approve before they apply.", "");
+    if (waitsForApproval(p.environment, nonProduction) && p.changes.some(isAction)) {
+      lines.push("> [!WARNING]", `> ${approvalNote(nonProduction)}`, "");
     }
     lines.push("| | Flag | Before | After |", "|---|---|---|---|");
     for (const c of p.changes) lines.push(planRow(c));
@@ -379,7 +393,8 @@ export function countDrift(plans: EnvironmentPlan[]): number {
   return plans.reduce((n, p) => n + p.changes.length, 0);
 }
 
-function describeDrift(c: Change): { git: string; live: string; what: string } {
+// environment: the plan's environment, named in the hint for a missing flag file.
+function describeDrift(c: Change, environment = ""): { git: string; live: string; what: string } {
   switch (c.kind) {
     case "update":
       return { git: both(c.after), live: both(c.before), what: "changed outside Git" };
@@ -403,12 +418,23 @@ function describeDrift(c: Change): { git: string; live: string; what: string } {
       return { git: `segments ${c.after.map(code).join(", ")}`, live: `segments ${c.before.map(code).join(", ")}`, what: "segment order changed outside Git" };
     case "environment":
       return { git: "this environment", live: `no such environment (Flagsmith has ${c.known.map(code).join(", ")})`, what: "environment renamed or deleted outside Git" };
+    case "nofile":
+      return {
+        git: "no flag file",
+        live: "this environment",
+        what:
+          `environment added or renamed outside Git; run flagops pull, or leave it unmanaged with ${code(`--skip-env ${!environment ? "<name>" : /^[\w.-]+$/.test(environment) ? environment : JSON.stringify(environment)}`)} ` +
+          `(Action input ${code("skip-environments")})`,
+      };
     case "segment":
       return c.found === 0
         ? { git: `override for segment ${code(c.segment)}`, live: "no such segment", what: "segment renamed or deleted outside Git" }
         : { git: `override for segment ${code(c.segment)}`, live: `${c.found} segments with this name`, what: "segment name no longer unique" };
   }
 }
+
+const approvalNote = (nonProduction?: string[]) =>
+  nonProduction ? "Not in the non-production list, so these changes wait for a reviewer's approval." : "Changes production. A reviewer must approve before they apply.";
 
 // When the plan itself can't run: replaces the previous plan comment on the pull request.
 export function planFailedMarkdown(reason: string): string {
@@ -418,7 +444,7 @@ export function planFailedMarkdown(reason: string): string {
     "",
     "The plan for the latest commit couldn't be made, so an earlier plan on this pull request may be out of date:",
     "",
-    "<pre>" + text(reason.split("\n")[0].slice(0, 200)) + "</pre>",
+    "<pre>" + text(reason.split("\n")[0].slice(0, 500)) + "</pre>",
     "",
     "The full message is in the run log. Fix the cause and push again.",
   ].join("\n") + "\n";
@@ -458,8 +484,8 @@ export function formatDriftMarkdown(plans: EnvironmentPlan[]): string {
   for (const p of productionFirst(drifted)) {
     lines.push("", `### ${code(p.environment)}`, "", "| Flag | In Git | Live in Flagsmith | |", "|---|---|---|---|");
     for (const c of p.changes) {
-      const d = describeDrift(c);
-      lines.push(`| ${c.kind === "environment" ? "(environment)" : code(c.flag)} | ${d.git} | **${d.live}** | ${d.what} |`);
+      const d = describeDrift(c, p.environment);
+      lines.push(`| ${c.flag === "" ? "(environment)" : code(c.flag)} | ${d.git} | **${d.live}** | ${d.what} |`);
     }
   }
   lines.push(
@@ -481,19 +507,24 @@ export function formatDrift(plans: EnvironmentPlan[]): string {
     if (p.changes.length === 0) continue;
     lines.push(`${safe(p.environment)}:`);
     for (const c of p.changes) {
-      const d = describeDrift(c);
+      const d = describeDrift(c, p.environment);
       // A missing environment has no flag name.
-      lines.push(`  ${c.kind === "environment" ? "(environment)" : safe(c.flag)}: Git says ${plain(d.git)}, Flagsmith has ${plain(d.live)} (${d.what})`);
+      lines.push(`  ${c.flag === "" ? "(environment)" : safe(c.flag)}: Git says ${plain(d.git)}, Flagsmith has ${plain(d.live)} (${plain(d.what)})`);
     }
   }
   lines.push("", `Drift found in ${total} place${total === 1 ? "" : "s"}.`);
   return lines.join("\n");
 }
 
-export function formatPlan(plans: EnvironmentPlan[], refs?: Map<string, Reference[]>): string {
+// approval: for plan, say which environments wait for a reviewer (see waitsForApproval). Left
+// out by apply, which runs after any approval.
+export function formatPlan(plans: EnvironmentPlan[], refs?: Map<string, Reference[]>, approval?: { nonProduction?: string[] }): string {
   const lines: string[] = [];
   for (const p of plans) {
     lines.push(`${safe(p.environment)}:`);
+    if (approval && waitsForApproval(p.environment, approval.nonProduction) && p.changes.some(isAction)) {
+      lines.push(`  (${approvalNote(approval.nonProduction)})`);
+    }
     if (p.changes.length === 0) lines.push("  no changes");
     else lines.push(...p.changes.map(describe));
   }
