@@ -137,10 +137,10 @@ With read-only keys, segment overrides and their priorities come from the enviro
 |---|---|
 | `flagops setup-github` | Set the GitHub side through the `gh` CLI: variable, secrets, environments, reviewers, ruleset (`--create-keys`, `--reviewer`, `--approvals`, `--repo`, `--project`, `--yes`) |
 | `flagops init` | Write the four GitHub workflows, `.github/CODEOWNERS` and a `.gitignore` line for `.env`, and list the setup steps left (`--non-production`, `--branch`, `--reviewer`, `--dir`, `--force`) |
-| `flagops validate` | Check the flag files without connecting to Flagsmith: schema, one file per environment, same flags in every file |
+| `flagops validate` | Check the flag files without connecting to Flagsmith: schema, one file per environment, same flags in every file. `--non-production <names>` also checks the apply workflow's list (below) |
 | `flagops check` | Test the connection and list projects |
 | `flagops pull` | Write each environment's flags to `flags/<environment>.yaml` |
-| `flagops plan` | Show what `apply` would change and where the changed flags are used in code |
+| `flagops plan` | Show what `apply` would change and where the changed flags are used in code. `--non-production <names>` checks the list and marks every other changed environment as waiting for approval |
 | `flagops apply` | Make Flagsmith match the YAML. Asks first; `--yes` skips the question (CI) |
 | `flagops drift` | Report differences between Flagsmith and YAML. Exit code 2 means drift |
 | `flagops stale` | List flags with the same setting everywhere, unchanged for `--days` (default 30) |
@@ -229,7 +229,9 @@ If Flagsmith holds a flag whose name or value FlagOps can't write back unchanged
 | `apply` | `admin-key` | Applies the YAML. Use two jobs (below) so production waits for approval |
 | `drift` | `environment-keys` | Opens an issue on drift and closes it when Flagsmith matches Git again |
 
-**Apply in two jobs**, as in the [example](examples/workflows/flagops-apply.yml). The first has `environment: non-production`, `environments: Development, Staging` and `allow-production: "false"`, so it refuses anything that looks like production. The second has `environment: production` and `skip-environments: Development, Staging`, so every other environment, including ones you add later, waits for a reviewer. Keep both lists the same (`flagops init --non-production` sets both): an environment skipped by the production job but missing from the non-production list is applied by neither job, and only drift would report it. All inputs, with defaults, are described in [`action.yml`](action.yml).
+**Apply in two jobs**, as in the [example](examples/workflows/flagops-apply.yml). The first has `environment: non-production`, `environments: Development, Staging` and `allow-production: "false"`, so it refuses anything that looks like production. The second has `environment: production` and `skip-environments: Development, Staging`, so every other environment, including ones you add later, waits for a reviewer. Keep both lists the same (`flagops init --non-production` sets both, and the `non-production` input of the checks below): an environment skipped by the production job but missing from the non-production list is applied by neither job, and only drift would report it. All inputs, with defaults, are described in [`action.yml`](action.yml).
+
+**Check the list on pull requests.** The example plan and validate workflows pass the same list as `non-production: Development, Staging` (CLI: `--non-production`). Both then fail if a listed name has no flag file (renamed or removed, say `Staging` became `Stage`), since both apply jobs would fail after merge, or if a listed name looks like production. The plan comment then warns on every changed environment outside the list, since those wait for a reviewer, whatever their names. Without the input, the warning goes on production-like names.
 
 `plan` and `drift` also accept `admin-key` if you don't set `environment-keys`, but then a pull request workflow holds the admin key.
 

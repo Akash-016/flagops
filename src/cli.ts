@@ -29,6 +29,7 @@ import { checklist, githubRepo, writeRepoFiles, writeWorkflows } from "./init.js
 import { fileURLToPath } from "node:url";
 import { ensureServerKeys, planSetup, realGh, runSetup } from "./setup.js";
 import { spawnSync } from "node:child_process";
+import { checkNonProduction, parseList } from "./validate.js";
 
 for (const method of ["log", "error"] as const) {
   const write = console[method];
@@ -260,12 +261,26 @@ async function readSource(project?: string): Promise<LiveSource> {
   return adminSource(fs, (await resolveProject(fs, project)).id);
 }
 
+const NON_PRODUCTION_HELP =
+  "comma-separated environments the apply workflow applies without approval; each must have a flag file, and plan warns that every other one waits for a reviewer";
+
+// --non-production for plan and validate: the apply workflow's list, checked against the files.
+function nonProductionList(value: string | undefined, files: FlagFile[]): string[] | undefined {
+  if (value === undefined) return undefined;
+  const list = parseList(value);
+  const problem = checkNonProduction(list, files.map((f) => f.environment));
+  if (problem) throw new Error(problem);
+  return list;
+}
+
 program
   .command("validate")
   .description("Check the flag files without connecting to Flagsmith (no API key needed)")
   .option("-d, --dir <dir>", "folder with the flag files", "flags")
-  .action(async (opts: { dir: string }) => {
+  .option("--non-production <names>", NON_PRODUCTION_HELP)
+  .action(async (opts: { dir: string; nonProduction?: string }) => {
     const files = await readFlagFiles(opts.dir);
+    nonProductionList(opts.nonProduction, files);
     const flags = new Set(files.flatMap((f) => Object.keys(f.flags))).size;
     console.log(`OK: ${files.length} environment file${files.length === 1 ? "" : "s"}, ${flags} flag${flags === 1 ? "" : "s"} each.`);
   });
@@ -278,6 +293,7 @@ interface PlanOptions {
   format: string;
   out?: string;
   code: string | false; // false when --no-code is given
+  nonProduction?: string;
 }
 
 program
@@ -291,8 +307,11 @@ program
   .option("-o, --out <file>", "also write the plan to this file")
   .option("--code <dir>", "folder to search for code that uses changed flags", ".")
   .option("--no-code", "don't search the code")
+  .option("--non-production <names>", NON_PRODUCTION_HELP)
   .action(async (opts: PlanOptions) => {
     if (!["text", "markdown"].includes(opts.format)) throw new Error(`--format must be text or markdown`);
+    // Checked against every flag file, before Flagsmith is asked anything.
+    const nonProduction = opts.nonProduction === undefined ? undefined : nonProductionList(opts.nonProduction, await readFlagFiles(opts.dir));
     const source = await readSource(opts.project);
     const plans = await buildPlans(source, opts.dir, opts.env, opts.skipEnv);
     const refs = opts.code === false ? undefined : await findReferences(opts.code, changedFlags(plans), [opts.dir]);
@@ -304,7 +323,7 @@ program
     if (mv.length > 0) {
       notes.push(multivariateNote(mv));
     }
-    const output = opts.format === "markdown" ? formatPlanMarkdown(plans, refs, notes) : formatPlan(plans, refs);
+    const output = opts.format === "markdown" ? formatPlanMarkdown(plans, refs, notes, nonProduction) : formatPlan(plans, refs, { nonProduction });
     console.log(output);
     if (opts.out) await writeFile(opts.out, output, "utf8");
   });

@@ -16,7 +16,8 @@
 # Every environment is applied by exactly one job. The non-production job applies only the
 # environments it lists, and refuses (changing nothing) if one of them looks like production.
 # The production job applies every other environment, so a new one (QA, Production EU) waits
-# for a reviewer until you add it to the non-production list. Keep the two lists the same.
+# for a reviewer until you add it to the non-production list. Keep the two lists the same, and
+# the non-production list in flagops-plan.yml and flagops-validate.yml, which check it.
 #
 # Only apply gets the admin key, and only through GitHub Environments limited to main,
 # so no pull request workflow can read it. Setup (Settings -> Environments):

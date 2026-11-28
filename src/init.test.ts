@@ -50,6 +50,38 @@ describe("flagops init", () => {
     expect(checklist({ ...opts, branch: "trunk" })).toContain("limited to the trunk branch");
   });
 
+  it("writes the non-production list into the plan and validate checks too", () => {
+    for (const name of ["flagops-plan.yml", "flagops-validate.yml"]) {
+      const template = readFileSync(path.join(templates, name), "utf8");
+      expect(template).toContain("non-production: Development, Staging");
+      const step = (out: string) => YAML.parse(out).jobs[Object.keys(YAML.parse(out).jobs)[0]].steps.find((st: { with?: { command?: string } }) => st.with?.command);
+      expect(step(customize(template, opts)).with["non-production"]).toBe("Development, Staging");
+      const out = customize(template, { dir: "config/flags", nonProduction: ["Dev", "QA"], branch: "main", force: false });
+      expect(out).toContain('non-production: "Dev, QA" # the same list as in flagops-apply.yml');
+      expect(step(out).with["non-production"]).toBe("Dev, QA");
+      expect(step(out).with.dir).toBe("config/flags");
+      expect(step(customize(template, { ...opts, nonProduction: ["yes"] })).with["non-production"]).toBe("yes"); // quoted, not a boolean
+    }
+  });
+
+  it("names the branch in the comments too, but only the word main", () => {
+    const comments = (s: string) => s.split("\n").filter((l) => l.includes("#")).join("\n");
+    for (const name of WORKFLOWS) {
+      const template = readFileSync(path.join(templates, name), "utf8");
+      const out = customize(template, { ...opts, branch: "trunk" });
+      expect(comments(out), name).not.toMatch(/\bmain\b/);
+      expect(out.replace(/\btrunk\b/g, "main").replace("# Written by flagops init.", "# Copy to .github/workflows/ in the repo that holds your flag files.")).toBe(template);
+      expect(customize(template, opts)).not.toContain("trunk");
+    }
+    const apply = customize(readFileSync(path.join(templates, "flagops-apply.yml"), "utf8"), { ...opts, branch: "release/v$1" });
+    expect(apply).toContain("# On merge to release/v$1: applies");
+    expect(apply).toContain("Selected branches -> release/v$1.");
+    expect(apply).toContain("workflow_dispatch: # run it by hand (Actions tab) to apply the current release/v$1 again");
+    expect(apply).toContain('branches: ["release/v$1"]');
+    const odd = "# The maintainer and domain remain on main.\nname: main # main, not mainline\nkey: main\n";
+    expect(customize(odd, { ...opts, branch: "dev" })).toBe("# The maintainer and domain remain on dev.\nname: main # dev, not mainline\nkey: main\n");
+  });
+
   it("takes $ in names literally", () => {
     const apply = readFileSync(path.join(templates, "flagops-apply.yml"), "utf8");
     const out = customize(apply, { dir: "a$1b", nonProduction: ["Dev$1x"], branch: "main", force: false });
