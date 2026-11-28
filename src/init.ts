@@ -11,14 +11,19 @@ export interface InitOptions {
   // Environments applied without approval. Every other environment (production, and any added
   // later) is applied by the job that waits for a reviewer.
   nonProduction: string[];
+  branch: string; // the branch apply runs on (the repository's default branch)
   force: boolean; // overwrite workflow files that already exist
 }
 
 // YAML-safe: plain words stay as they are, anything else is quoted.
-const yamlValue = (s: string) => (/^[A-Za-z0-9_.-]+$/.test(s) ? s : JSON.stringify(s));
+// Plain words stay as they are; anything YAML could read as something else (null, true, 1e3,
+// "-", "a, b") is quoted.
+const YAML_WORDS = /^(null|true|false|yes|no|on|off|y|n|~)$/i;
+const yamlValue = (s: string) => (/^[A-Za-z][A-Za-z0-9_.-]*$/.test(s) && !YAML_WORDS.test(s) ? s : JSON.stringify(s));
 
 export function customize(template: string, opts: InitOptions): string {
   let s = template.replace(/^# Copy to \.github\/workflows\/ in the repo that holds your flag files\.\n/, "# Written by flagops init.\n");
+  if (opts.branch !== "main") s = s.replace(/^(\s+branches:) \[main\]$/gm, (_, key: string) => `${key} [${yamlValue(opts.branch)}]`);
   const list = opts.nonProduction.join(", ");
   if (list !== "Development, Staging") {
     // The same list in both jobs: applied by one, left out by the other.
@@ -137,11 +142,11 @@ export function checklist(opts: InitOptions, repo?: string): string {
     "     gh variable set FLAGSMITH_API_URL --body https://flagsmith.example.com/api/v1",
     "2. Secret FLAGSMITH_ENVIRONMENT_KEYS: one read-only server-side key per environment (Flagsmith: Environment settings -> SDK Keys), separated by spaces:",
     "     gh secret set FLAGSMITH_ENVIRONMENT_KEYS",
-    `3. Environments "non-production" and "production" (${repo ? `${settings}/environments` : "Settings -> Environments"}): both limited to the main branch, each with the secret FLAGSMITH_ADMIN_KEY:`,
+    `3. Environments "non-production" and "production" (${repo ? `${settings}/environments` : "Settings -> Environments"}): both limited to the ${opts.branch} branch, each with the secret FLAGSMITH_ADMIN_KEY:`,
     "     gh secret set FLAGSMITH_ADMIN_KEY --env non-production",
     "     gh secret set FLAGSMITH_ADMIN_KEY --env production",
     `   On "production" also add Required reviewers, turn on Prevent self-review, and turn off Allow administrators to bypass.`,
-    `4. A ruleset on main (${repo ? `${settings}/rules` : "Settings -> Rules"}): require a pull request, the "validate" check, and code owner review for /.github/ (init wrote .github/CODEOWNERS if it could tell your GitHub owner; commit it).`,
+    `4. A ruleset on ${opts.branch} (${repo ? `${settings}/rules` : "Settings -> Rules"}): require a pull request, the "validate" check, and code owner review for /.github/ (init wrote .github/CODEOWNERS if it could tell your GitHub owner; commit it).`,
     `5. Export your flags and commit them: flagops pull --dir ${opts.dir}`,
     "",
     `The apply workflow applies ${opts.nonProduction.join(", ")} without approval and every other environment after a reviewer approves. To change that list, edit both jobs (or run init again with --non-production --force).`,

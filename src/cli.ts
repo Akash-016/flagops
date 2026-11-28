@@ -68,12 +68,16 @@ program
   .option("-d, --dir <dir>", "folder for the flag files", "flags")
   .option("--non-production <names>", "comma-separated environments applied without approval; every other one waits for a reviewer", "Development, Staging")
   .option("--force", "overwrite workflow files that already exist")
-  .action(async (opts: { dir: string; nonProduction: string; force?: boolean }) => {
+  .option("--branch <name>", "branch that apply runs on (default: the remote's default branch, else main)")
+  .action(async (opts: { dir: string; nonProduction: string; force?: boolean; branch?: string }) => {
     const nonProduction = opts.nonProduction.split(",").map((e) => e.trim()).filter(Boolean);
     if (nonProduction.length === 0) throw new Error("--non-production needs at least one environment name");
     const prodLike = nonProduction.filter(isProduction);
     if (prodLike.length > 0) throw new Error(`${prodLike.join(", ")} looks like production; it must not be applied without approval.`);
-    const options = { dir: opts.dir, nonProduction, force: Boolean(opts.force) };
+    // The branch apply runs on: --branch, else the remote's default branch, else main.
+    const head = spawnSync("git", ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], { encoding: "utf8" }).stdout?.trim() ?? "";
+    const branch = opts.branch ?? (head.startsWith("origin/") ? head.slice("origin/".length) : "main");
+    const options = { dir: opts.dir, nonProduction, branch, force: Boolean(opts.force) };
     // The example workflows ship with FlagOps, next to dist/.
     const here = typeof __dirname === "string" ? __dirname : path.dirname(fileURLToPath(import.meta.url));
     const { written, kept } = await writeWorkflows(".", path.resolve(here, "..", "examples", "workflows"), options);
@@ -84,6 +88,7 @@ program
     const files = await writeRepoFiles(".", repo?.split("/")[0]);
     for (const file of files.written) console.log(`  wrote ${file}`);
     for (const note of files.notes) console.log(`\nNote: ${note}`);
+    if (kept.length > 0) console.log("\nKept files weren't changed, so they may not match the list below. Run with --force to rewrite them.");
     console.log("\n" + checklist(options, repo));
   });
 
@@ -97,7 +102,7 @@ program
   .option("--create-keys", "create the read-only server-side keys in Flagsmith (otherwise FLAGSMITH_ENVIRONMENT_KEYS is used)")
   .option("-y, --yes", "don't ask for confirmation")
   .action(async (opts: { repo?: string; project?: string; reviewer?: string[]; approvals?: string; createKeys?: boolean; yes?: boolean }) => {
-    const givenApprovals = opts.approvals === undefined ? undefined : Number(opts.approvals);
+    const givenApprovals = opts.approvals === undefined ? undefined : opts.approvals.trim() === "" ? Number.NaN : Number(opts.approvals);
     if (givenApprovals !== undefined && (!Number.isInteger(givenApprovals) || givenApprovals < 0 || givenApprovals > 6)) {
       throw new Error("--approvals must be a whole number from 0 to 6");
     }
@@ -154,6 +159,7 @@ program
     }
     console.log(
       `\nDone. Still to do by hand: check .github/CODEOWNERS (flagops init writes it; GitHub needs @user or @org/team)` +
+        (solo ? "" : `. List your reviewers there too (for example /.github/ @${me || "you"} @${reviewers.find((r) => r.toLowerCase() !== me.toLowerCase()) ?? "teammate"}), or nobody can approve your workflow changes`) +
         (blockAdminBypass ? "" : ', turn off "Allow administrators to bypass" on the production environment once a teammate can approve') +
         ", then run flagops pull and commit the flag files.",
     );

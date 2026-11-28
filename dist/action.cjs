@@ -27194,6 +27194,13 @@ function driftFailedMarkdown(reason) {
 
 // src/action.ts
 var input2 = (name) => (process.env[`INPUT_${name}`] ?? "").trim();
+function flag(name, fallback) {
+  const v = input2(name).toLowerCase();
+  if (v === "") return fallback;
+  if (v === "true") return true;
+  if (v === "false") return false;
+  fail(`${name.toLowerCase().replace(/_/g, "-")} must be true or false, got '${input2(name)}'`);
+}
 function fail(message) {
   console.log(`::error::${message}`);
   process.exit(1);
@@ -27222,7 +27229,9 @@ if (command === "apply" || !hasEnvKeys) {
 if (!process.env.FLAGSMITH_API_URL?.trim()) {
   fail("api-url is empty. Add a repository variable FLAGSMITH_API_URL (Settings -> Secrets and variables -> Actions -> Variables).");
 }
-if (command === "apply" && input2("LATEST_ONLY") !== "false") {
+var latestOnly = flag("LATEST_ONLY", true);
+var allowProduction = flag("ALLOW_PRODUCTION", true);
+if (command === "apply" && latestOnly) {
   const ref = process.env.GITHUB_REF ?? "";
   const sha = process.env.GITHUB_SHA ?? "";
   const cwd = process.env.GITHUB_WORKSPACE ?? ".";
@@ -27254,7 +27263,7 @@ for (const env of input2("ENVIRONMENTS").split(",").map((e) => e.trim()).filter(
 for (const env of input2("SKIP_ENVIRONMENTS").split(",").map((e) => e.trim()).filter(Boolean)) {
   args.push("--skip-env", env);
 }
-if (command === "apply" && input2("ALLOW_PRODUCTION") === "false") args.push("--no-production");
+if (command === "apply" && !allowProduction) args.push("--no-production");
 var runnerTemp = process.env.RUNNER_TEMP ?? ".";
 var reportFile = import_node_path.default.join(runnerTemp, `flagops-${command}.md`);
 var extra = command === "apply" ? ["--yes"] : ["--format", "markdown", "--out", reportFile];

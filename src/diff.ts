@@ -165,15 +165,21 @@ export function archiveConflicts(plans: EnvironmentPlan[]): string[] {
 const changesLabel = (n: number) => `${n} change${n === 1 ? "" : "s"}`;
 
 // Order environments the way changes flow: development first, then staging, production last.
-// Production is a whole word: "Production", "prod-eu", "prd", "Live". Not "Non-Prod",
-// "Preprod" or "Product Sandbox", which rank with staging.
-const PROD_WORDS = ["prod", "production", "prd", "live"];
+// A word that starts with "prod" or "prd" counts as production ("Production", "prod-eu", "Prod2",
+// "ProdEU", "prd01", "Produktion", "Producción"), and so do "live" and "golive". Not "Product
+// Sandbox", and not when "non" or "pre" comes first ("Non-Prod", "Preprod", "Pre Production"),
+// which rank with staging. Accents and full-width letters are folded first. This is the safety
+// net for the job without approval, so it errs towards "production".
+const prodWord = (w: string) =>
+  ((w.startsWith("prod") && !(w.startsWith("product") && !w.startsWith("production"))) || /^prd/.test(w) || w === "live" || w === "golive");
 function environmentRank(name: string): number {
-  const words = name.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const folded = name.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const words = folded.split(/[^a-z0-9]+/).filter(Boolean);
   const negated = (i: number) => i > 0 && ["non", "pre"].includes(words[i - 1]);
-  if (words.some((w, i) => PROD_WORDS.includes(w) && !negated(i))) return 2;
-  if (words.some((w, i) => PROD_WORDS.includes(w) && negated(i))) return 1;
-  if (/stag|qa|test|uat|preprod|nonprod/.test(words.join(" "))) return 1;
+  const inner = (w: string) => /^(non|pre)(prod|prd)/.test(w);
+  if (words.some((w, i) => prodWord(w) && !negated(i))) return 2;
+  if (words.some((w, i) => (prodWord(w) && negated(i)) || inner(w))) return 1;
+  if (/stag|qa|test|uat/.test(words.join(" "))) return 1;
   return 0;
 }
 
@@ -498,6 +504,8 @@ export function formatPlan(plans: EnvironmentPlan[], refs?: Map<string, Referenc
   }
   const actions = countActions(plans);
   lines.push("");
-  lines.push(actions === 0 ? "Nothing to apply." : `${changesLabel(actions)} to apply.`);
+  const missing = missingEnvironments(plans);
+  if (missing.length > 0) lines.push(`Apply will stop, changing nothing: Flagsmith has no environment named ${missing.map(safe).join(", ")}.`);
+  else lines.push(actions === 0 ? "Nothing to apply." : `${changesLabel(actions)} to apply.`);
   return lines.join("\n");
 }

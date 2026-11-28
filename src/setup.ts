@@ -89,7 +89,7 @@ function environment(gh: Gh, repo: string, name: string, branch: string, reviewe
   }
   api(gh, "PUT", `repos/${repo}/environments/${name}`, body);
   const policies = api<{ branch_policies: { name: string; type?: string }[] }>(gh, "GET", `repos/${repo}/environments/${name}/deployment-branch-policies`);
-  if (!policies.branch_policies.some((p) => p.name === branch)) {
+  if (!policies.branch_policies.some((p) => p.name === branch && (p.type ?? "branch") === "branch")) {
     api(gh, "POST", `repos/${repo}/environments/${name}/deployment-branch-policies`, { name: branch, type: "branch" });
   }
 }

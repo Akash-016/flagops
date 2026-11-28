@@ -6,7 +6,7 @@ import YAML from "yaml";
 import { checklist, customize, githubOwnerType, githubRepo, WORKFLOWS, writeRepoFiles, writeWorkflows } from "./init.js";
 
 const templates = path.resolve(import.meta.dirname, "..", "examples", "workflows");
-const opts = { dir: "flags", nonProduction: ["Development", "Staging"], force: false };
+const opts = { dir: "flags", nonProduction: ["Development", "Staging"], branch: "main", force: false };
 
 describe("flagops init", () => {
   it("writes the four example workflows, and keeps existing ones unless forced", async () => {
@@ -23,7 +23,7 @@ describe("flagops init", () => {
 
   it("adjusts the flag folder and production name, and the result is still valid YAML", () => {
     const apply = readFileSync(path.join(templates, "flagops-apply.yml"), "utf8");
-    const out = customize(apply, { dir: "config/flags", nonProduction: ["Dev", "QA"], force: false });
+    const out = customize(apply, { dir: "config/flags", nonProduction: ["Dev", "QA"], branch: "main", force: false });
     expect(out).toContain("  environments: \"Dev, QA\"");
     expect(out).toContain("skip-environments: \"Dev, QA\"");
     expect(out).not.toContain("Development, Staging");
@@ -35,9 +35,24 @@ describe("flagops init", () => {
     expect(customize(apply, opts)).toContain("# Written by flagops init.");
   });
 
+  it("writes the repository's branch, and quotes anything YAML would misread", () => {
+    const apply = readFileSync(path.join(templates, "flagops-apply.yml"), "utf8");
+    const out = customize(apply, { dir: "flags", nonProduction: ["null"], branch: "master", force: false });
+    expect(out).toContain("branches: [master]");
+    expect(out).not.toContain("branches: [main]");
+    const workflow = YAML.parse(out);
+    expect(workflow.on.push.branches).toEqual(["master"]);
+    const nonProd = workflow.jobs["apply-non-production"].steps.find((st: { with?: { command?: string } }) => st.with?.command === "apply");
+    expect(nonProd.with.environments).toBe("null"); // a string, not YAML null
+    for (const odd of ["-", "1e3", "true", "Dev, QA"]) {
+      expect(() => YAML.parse(customize(apply, { dir: "flags", nonProduction: [odd], branch: "main", force: false }))).not.toThrow();
+    }
+    expect(checklist({ ...opts, branch: "trunk" })).toContain("limited to the trunk branch");
+  });
+
   it("takes $ in names literally", () => {
     const apply = readFileSync(path.join(templates, "flagops-apply.yml"), "utf8");
-    const out = customize(apply, { dir: "a$1b", nonProduction: ["Dev$1x"], force: false });
+    const out = customize(apply, { dir: "a$1b", nonProduction: ["Dev$1x"], branch: "main", force: false });
     expect(out).toContain('environments: "Dev$1x"');
     expect(out).toContain('- "a$1b/**"');
     expect(() => YAML.parse(out)).not.toThrow();

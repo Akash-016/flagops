@@ -11,6 +11,7 @@ import {
   formatPlan,
   formatPlanMarkdown,
   guardOutput,
+  isProduction,
   multivariateNote,
   planFailedMarkdown,
   sortByEnvironment,
@@ -215,6 +216,20 @@ describe("formatPlanMarkdown", () => {
     expect(md).toContain("A reviewer must approve");
     expect(md.indexOf("<code>Prod</code> (production)")).toBeLessThan(md.indexOf("### <code>Dev-a</code>"));
     expect(md.indexOf("### <code>Dev-a</code>")).toBeLessThan(md.indexOf("### <code>Dev-b</code>"));
+  });
+
+  it("errs towards production for the safety net: prefixes, digits, accents, full-width letters", () => {
+    for (const name of ["Prod2", "ProdEU", "Production1", "prd01", "GoLive", "Produktion", "Producción", "\uff30roduction", "PRD"]) {
+      expect(isProduction(name), name).toBe(true);
+    }
+    for (const name of ["Product Sandbox", "Products", "Non-Prod", "nonprod", "Preprod", "Pre Production EU", "Development", "QA"]) {
+      expect(isProduction(name), name).toBe(false);
+    }
+  });
+
+  it("says in the text plan when apply will stop on a missing environment", () => {
+    const plan = { environment: "QA2", changes: [{ kind: "environment" as const, flag: "" as const, known: ["Production"] }] };
+    expect(formatPlan([plan])).toContain("Apply will stop, changing nothing: Flagsmith has no environment named QA2.");
   });
 
   it("recognises production as a whole word, not a substring", () => {

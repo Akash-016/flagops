@@ -8,6 +8,16 @@ import { driftFailedMarkdown, guardOutput, planFailedMarkdown } from "./diff.js"
 
 const input = (name: string) => (process.env[`INPUT_${name}`] ?? "").trim();
 
+// "true" or "false", in any case and with spaces trimmed. Anything else fails, so a typo can
+// never quietly turn a safety check off.
+function flag(name: string, fallback: boolean): boolean {
+  const v = input(name).toLowerCase();
+  if (v === "") return fallback;
+  if (v === "true") return true;
+  if (v === "false") return false;
+  fail(`${name.toLowerCase().replace(/_/g, "-")} must be true or false, got '${input(name)}'`);
+}
+
 function fail(message: string): never {
   console.log(`::error::${message}`);
   process.exit(1);
@@ -48,7 +58,9 @@ if (!process.env.FLAGSMITH_API_URL?.trim()) {
 // Re-running an old workflow run reuses its commit. For apply that could put old flag files
 // back, so apply only runs if its flag files are the same as on the tip of its branch. Other
 // commits since (a README change, say) don't matter.
-if (command === "apply" && input("LATEST_ONLY") !== "false") {
+const latestOnly = flag("LATEST_ONLY", true);
+const allowProduction = flag("ALLOW_PRODUCTION", true);
+if (command === "apply" && latestOnly) {
   const ref = process.env.GITHUB_REF ?? "";
   const sha = process.env.GITHUB_SHA ?? "";
   const cwd = process.env.GITHUB_WORKSPACE ?? ".";
@@ -81,7 +93,7 @@ for (const env of input("ENVIRONMENTS").split(",").map((e) => e.trim()).filter(B
 for (const env of input("SKIP_ENVIRONMENTS").split(",").map((e) => e.trim()).filter(Boolean)) {
   args.push("--skip-env", env);
 }
-if (command === "apply" && input("ALLOW_PRODUCTION") === "false") args.push("--no-production");
+if (command === "apply" && !allowProduction) args.push("--no-production");
 
 const runnerTemp = process.env.RUNNER_TEMP ?? ".";
 const reportFile = path.join(runnerTemp, `flagops-${command}.md`);
