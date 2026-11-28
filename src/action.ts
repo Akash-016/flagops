@@ -23,6 +23,8 @@ function fail(message: string): never {
 }
 
 const command = input("COMMAND");
+// The apply workflow's non-production list, for plan and validate. The CLI splits and checks it.
+const nonProduction = input("NON_PRODUCTION") ? [`--non-production=${input("NON_PRODUCTION")}`] : [];
 if (!["validate", "plan", "apply", "drift"].includes(command)) {
   fail(`command must be validate, plan, apply or drift, got '${command}'`);
 }
@@ -32,7 +34,7 @@ const cli = path.join(actionRoot, "dist", "cli.cjs");
 
 // validate works offline: no key, no URL, safe on pull requests from forks.
 if (command === "validate") {
-  const r = spawnSync(process.execPath, [cli, "validate", "--dir", input("DIR") || "flags"], { stdio: "inherit" });
+  const r = spawnSync(process.execPath, [cli, "validate", "--dir", input("DIR") || "flags", ...nonProduction], { stdio: "inherit" });
   process.exit(r.status ?? 1);
 }
 
@@ -93,6 +95,7 @@ for (const env of input("SKIP_ENVIRONMENTS").split(",").map((e) => e.trim()).fil
   args.push("--skip-env", env);
 }
 if (command === "apply" && !allowProduction) args.push("--no-production");
+if (command === "plan") args.push(...nonProduction);
 
 const runnerTemp = process.env.RUNNER_TEMP ?? ".";
 const reportFile = path.join(runnerTemp, `flagops-${command}.md`);

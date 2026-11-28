@@ -21,7 +21,7 @@ Your flags live in YAML files in a Git repo, one file per environment. FlagOps k
 | **Plan on every pull request** | A bot comments with a table of what will change, in which environment, and where in your code each changed flag is used. |
 | **Apply on merge** | Development and Staging update first. Production waits until a named reviewer approves. |
 | **Segment overrides** | Per-segment on/off and value, in priority order, reviewed like any other change: "beta users get the new search in Production" is a pull request. |
-| **Catch drift** | A scheduled check opens an issue when a flag's on/off, value or segment overrides in Flagsmith no longer match Git (someone used the dashboard), and closes it once fixed. |
+| **Catch drift** | A scheduled check opens an issue when a flag's on/off, value, variant weights or segment overrides in Flagsmith no longer match Git (someone used the dashboard), or an environment has no flag file, and closes it once fixed. |
 | **Find stale flags** | Lists flags with the same setting in every environment for 30+ days, with the code to clean up. |
 | **Validate offline** | Checks the files without an API key, so it runs safely on every pull request, forks included. |
 | **Never deletes flags** | Flags missing from YAML are reported, not removed. |
@@ -52,41 +52,43 @@ Open http://localhost:8000, sign up, and create an organisation and a project.
 
 **2. Create an Admin API key**
 
-Organisation Settings → API Keys → Create. Put it in a `.env` file in the folder you run FlagOps from (never commit it; FlagOps reads `.env` from that folder only, and never inside GitHub Actions):
+Organisation Settings → API Keys → Create. Put it in a `.env` file at the top of your own repository, the one that will hold your `flags/` folder. Run steps 4 and 5 there: FlagOps reads `.env` from the current folder only, and never inside GitHub Actions. Never commit it (`init` adds it to `.gitignore`). For step 3, put a copy in the `flagops` folder too.
 
 ```bash
 FLAGSMITH_API_URL=http://localhost:8000/api/v1
 FLAGSMITH_ADMIN_KEY=your-key
 ```
 
-**3. Optional: load demo data** (3 environments, 7 sample flags, 2 segments and a segment override)
+**3. Optional: load demo data** (3 environments, 7 sample flags, 2 segments and a segment override), in the `flagops` folder
 
 ```bash
 npm install
 npm run seed
 ```
 
-**4. Export your flags to YAML**
+**4. Export your flags to YAML**, in your own repository
 
 ```bash
 npx github:Akash-016/flagops#v1 pull
 ```
 
-This writes `flags/development.yaml`, `flags/staging.yaml` and `flags/production.yaml`. Edit one, then:
+This writes `flags/development.yaml`, `flags/staging.yaml` and `flags/production.yaml`. If you later rename or delete an environment in Flagsmith, `pull` names the old file it left behind (`apply` stops while it is there); `pull --prune` deletes it. Edit one, then:
 
 ```bash
 npx github:Akash-016/flagops#v1 plan     # what would change
 npx github:Akash-016/flagops#v1 apply    # make the change (asks first)
 ```
 
-**5. Set up the GitHub Action for your team** (a few minutes with `setup-github`; 45–90 minutes by hand) in the repo that holds your `flags/` folder
+**5. Set up the GitHub Action for your team** (a few minutes with `setup-github`; 45–90 minutes by hand), in the same repository as step 4, with the `.env` there. `init` and `setup-github` find the GitHub repository from `origin`; if `origin` isn't on GitHub, pass `--repo owner/name` to `setup-github`.
 
 ```bash
-npx github:Akash-016/flagops#v1 init                                          # Development and Staging apply without approval
+npx github:Akash-016/flagops#v1 init --reviewer your-teammate                 # teammate (leave out if you work alone)
 npx github:Akash-016/flagops#v1 init --non-production "Development, Staging, QA"  # your own list (or --dir for another folder)
 ```
 
-`init` writes the four [example workflows](examples/workflows) into `.github/workflows/`, adjusted to your folder and non-production environments. It also writes `.github/CODEOWNERS` if you have none (for an organization, a placeholder to fill in with `@org/team`, because GitHub ignores a bare `@org`), adds `.env` to `.gitignore`, and prints the steps below with links to your repository's settings pages. The listed non-production environments apply without approval; every other environment, including ones you add later, waits for a reviewer.
+`init` writes the four [example workflows](examples/workflows) into `.github/workflows/`, adjusted to your folder and non-production environments. Without `--non-production`, it takes the list from the flag files `pull` wrote in step 4: every environment that doesn't look like production, development first. With no flag files (or only production-like ones) it uses `Development, Staging`. It prints the list and where it came from. `validate` and `plan` fail if a listed name has no flag file, so run `pull` first, or fix the list. `init` also writes `.github/CODEOWNERS`, only if none exists and `origin` is a GitHub repository, naming the repository owner and each `--reviewer` for `/.github/` (for an organization, a placeholder to fill in with `@org/team`, because GitHub ignores a bare `@org`). It adds `.env` to `.gitignore`, and prints the steps below with links to your repository's settings pages. The listed non-production environments apply without approval; every other environment, including ones you add later, waits for a reviewer.
+
+**Before `setup-github`:** in a team, add each teammate to the repository with write access first, since GitHub only accepts collaborators as required reviewers. Then commit and push the files `init` wrote: after `setup-github` adds the ruleset, changes go through pull requests. Push `flags/` later, in a pull request, since a push to `flags/` on the default branch starts the apply workflow.
 
 **Or let FlagOps do the GitHub settings** with the [GitHub CLI](https://cli.github.com) (`gh auth login` first, with admin rights on the repo):
 
@@ -94,7 +96,9 @@ npx github:Akash-016/flagops#v1 init --non-production "Development, Staging, QA"
 npx github:Akash-016/flagops#v1 setup-github --create-keys --reviewer your-teammate
 ```
 
-It shows its plan and asks before changing anything. With `--create-keys` it reuses the read-only "flagops-ci" keys in Flagsmith when it can see them, and creates the rest. Then it sets the variable, both secrets, both environments limited to the repository's default branch, the production reviewers with self-review blocked, and a ruleset on the default branch. With a teammate reviewer, the ruleset needs 1 approval and code owner review (`--approvals` changes the number). If you are the only maintainer, it asks for no approval and no code owner review, so you can still merge, and it leaves admin bypass on, so you are never locked out of Production. Running it again updates the same settings instead of adding copies. Left for you: run `init` first if you haven't (for `CODEOWNERS`), then the first `flagops pull`.
+It shows its plan and asks before changing anything. With `--create-keys` it reuses the read-only "flagops-ci" keys in Flagsmith when it can see them, and creates the rest. Then it sets the variable, both secrets, both environments limited to the repository's default branch, the production reviewers with self-review blocked, and a ruleset on the default branch. If you name a teammate with `--reviewer` (a login with write access; a reviewer without it gets a note and doesn't count, since GitHub ignores their approval), or anyone else has write access to the repository, the ruleset needs 1 approval and code owner review (`--approvals` changes the number; `--approvals 0` turns review off, with a note). If it can't read the repository's collaborators, it assumes a team: 1 approval and code owner review. Only when nobody else can write does it ask for no approval and no code owner review, so you can still merge. Admin bypass on Production stays on unless a `--reviewer` other than you can approve, so you are never locked out of it. When code owner review is on, it reads CODEOWNERS where GitHub does (`.github/CODEOWNERS`, then `CODEOWNERS`, then `docs/CODEOWNERS`, from the top of the repository) and warns if, by GitHub's rule that the last matching line wins, you are the only owner of the apply workflow, of CODEOWNERS itself, or of other files (`* @you`), because then nobody else can approve changes to them. It also removes deployment branch policies other than the default branch from both environments, and names them in the plan; if it can't read them, the plan says so and it removes none. Running it again updates the same settings instead of adding copies. Left for you: run `init` first if you haven't (for `CODEOWNERS`), then open a pull request that adds `flags/`.
+
+**Working alone.** Without `--reviewer`, production applies without a pause. With `--reviewer <your own login>`, production pauses and you release it as admin: admin bypass stays on, so you are never locked out. When a teammate joins, add them to the repository and run `setup-github` again with `--reviewer <teammate>` to require their approval.
 
 Or do it by hand:
 
@@ -105,7 +109,7 @@ Or do it by hand:
 - [ ] **Flags in Git.** Run `flagops pull`, commit `flags/`, and open a pull request with one small change to see the plan comment.
 - [ ] Read the [security model](#security-model).
 
-The examples use GitHub's `ubuntu-latest` runners, which need Flagsmith on an address they can reach. If Flagsmith runs on a private network, use a [self-hosted runner](https://docs.github.com/en/actions/hosting-your-own-runners), preferably in a private repo on a plan that has environments and required reviewers (see step 4). On a public repo, follow the runner advice in the [security model](#security-model). The [demo repo](https://github.com/Akash-016/flagops-demo) is public and runs Flagsmith on the maintainer's machine.
+The examples use GitHub's `ubuntu-latest` runners, which need Flagsmith on an address they can reach. If Flagsmith runs on a private network, use a [self-hosted runner](https://docs.github.com/en/actions/hosting-your-own-runners), preferably in a private repo on a plan that has environments and required reviewers (see **Environments** in step 5). On a public repo, follow the runner advice in the [security model](#security-model). The [demo repo](https://github.com/Akash-016/flagops-demo) is public and runs Flagsmith on the maintainer's machine.
 
 ## How FlagOps uses Flagsmith
 
@@ -137,15 +141,21 @@ With read-only keys, segment overrides and their priorities come from the enviro
 |---|---|
 | `flagops setup-github` | Set the GitHub side through the `gh` CLI: variable, secrets, environments, reviewers, ruleset (`--create-keys`, `--reviewer`, `--approvals`, `--repo`, `--project`, `--yes`) |
 | `flagops init` | Write the four GitHub workflows, `.github/CODEOWNERS` and a `.gitignore` line for `.env`, and list the setup steps left (`--non-production`, `--branch`, `--reviewer`, `--dir`, `--force`) |
-| `flagops validate` | Check the flag files without connecting to Flagsmith: schema, one file per environment, same flags in every file |
+| `flagops validate` | Check the flag files without connecting to Flagsmith: schema, one file per environment, same flags in every file. `--non-production <names>` also checks the apply workflow's list (below) |
 | `flagops check` | Test the connection and list projects |
-| `flagops pull` | Write each environment's flags to `flags/<environment>.yaml` |
-| `flagops plan` | Show what `apply` would change and where the changed flags are used in code |
+| `flagops pull` | Write each environment's flags to `flags/<environment>.yaml`. `--prune` deletes flag files whose environment Flagsmith no longer has; without it, `pull` lists them |
+| `flagops plan` | Show what `apply` would change and where the changed flags are used in code. `--non-production <names>` checks the list and marks every other changed environment as waiting for approval |
 | `flagops apply` | Make Flagsmith match the YAML. Asks first; `--yes` skips the question (CI) |
-| `flagops drift` | Report differences between Flagsmith and YAML. Exit code 2 means drift |
+| `flagops drift` | Report differences between Flagsmith and YAML, including Flagsmith environments with no flag file. Exit code 2 means drift |
 | `flagops stale` | List flags with the same setting everywhere, unchanged for `--days` (default 30) |
 
 `plan` and `drift` use read-only keys when `FLAGSMITH_ENVIRONMENT_KEYS` is set (server-side keys separated by spaces), and the admin key otherwise.
+
+`plan` and `stale` search your code for each flag they list, `.env` files included. It prints only file and line number (`src/app.ts:12`), never the line itself, so values in those files stay out of the output.
+
+`pull --prune` only deletes `.yaml`/`.yml` files that are valid flag files naming an environment Flagsmith doesn't have. It never touches other files and skips symbolic links. It refuses, deleting and writing nothing, when Flagsmith lists no environments for the project or when none of the flag files match one of its environments, since that usually means the wrong `--project`. Without `--prune`, `pull` says so instead of listing every file as stale.
+
+`drift` reports a Flagsmith environment with no flag file as drift (exit code 2, and the drift issue), so a new or renamed environment doesn't go unmanaged. It doesn't check this with `--env`. To leave an environment unmanaged on purpose (a sandbox, say), name it with `--skip-env` (Action input `skip-environments`): for drift that may be a Flagsmith environment with no flag file, and the other environments are still checked. With read-only keys it only knows the environments it has keys for, so an environment without a key isn't reported.
 
 Common options:
 
@@ -242,7 +252,9 @@ Percentages run from 0 to 100, decimals allowed, and add up to 100 at most. An o
 | `apply` | `admin-key` | Applies the YAML. Use two jobs (below) so production waits for approval |
 | `drift` | `environment-keys` | Opens an issue on drift and closes it when Flagsmith matches Git again |
 
-**Apply in two jobs**, as in the [example](examples/workflows/flagops-apply.yml). The first has `environment: non-production`, `environments: Development, Staging` and `allow-production: "false"`, so it refuses anything that looks like production. The second has `environment: production` and `skip-environments: Development, Staging`, so every other environment, including ones you add later, waits for a reviewer. Keep both lists the same (`flagops init --non-production` sets both): an environment skipped by the production job but missing from the non-production list is applied by neither job, and only drift would report it. All inputs, with defaults, are described in [`action.yml`](action.yml).
+**Apply in two jobs**, as in the [example](examples/workflows/flagops-apply.yml). The first has `environment: non-production`, `environments: Development, Staging` and `allow-production: "false"`, so it refuses anything that looks like production. The second has `environment: production` and `skip-environments: Development, Staging`, so every other environment, including ones you add later, waits for a reviewer. Keep both lists the same (`flagops init --non-production` sets both, and the `non-production` input of the checks below): an environment skipped by the production job but missing from the non-production list is applied by neither job, and only drift would report it. All inputs, with defaults, are described in [`action.yml`](action.yml).
+
+**Check the list on pull requests.** The example plan and validate workflows pass the same list as `non-production: Development, Staging` (CLI: `--non-production`). Both then fail if a listed name has no flag file (renamed or removed, say `Staging` became `Stage`), since both apply jobs would fail after merge, or if a listed name looks like production. The plan comment then warns on every changed environment outside the list, since those wait for a reviewer, whatever their names. Without the input, the warning goes on production-like names.
 
 `plan` and `drift` also accept `admin-key` if you don't set `environment-keys`, but then a pull request workflow holds the admin key.
 
@@ -260,14 +272,14 @@ FlagOps makes Git the record of every flag change, and makes production changes 
 - The admin key is only an environment secret of the `non-production` and `production` GitHub Environments. Both accept deployments from `main` only, so a job started from a pull request or another branch can't get it. Don't also store it as a repository secret.
 - To change flags, a change must reach `main`, through a pull request if branch protection requires one. Production also waits for a required reviewer.
 
-**The production gate is only as strong as the review of workflow changes.** Flagsmith organisation API keys can change every environment, so the `non-production` job holds a key that could change Production too; only its workflow file limits it to Development and Staging. Someone who can merge a workflow change without review can remove that limit. Require approvals and code owner review for `.github/`, as in the [quick start](#quick-start). A one-person repository, like the demo, can't require a second reviewer, so there the gate stops mistakes, not its owner.
+**The production gate is only as strong as the review of workflow changes.** Flagsmith organisation API keys can change every environment, so the `non-production` job holds a key that could change Production too; only its workflow file limits it to Development and Staging. Open-source Flagsmith can't scope an API key to some environments: [role-based access and scoped API keys](https://docs.flagsmith.com/system-administration/rbac) are paid features. With them, you can give the `non-production` job a key that has no Production permissions, so even a changed workflow couldn't touch Production through it. Someone who can merge a workflow change without review can remove that limit. Require approvals and code owner review for `.github/`, as in the [quick start](#quick-start). A one-person repository, like the demo, can't require a second reviewer, so there the gate stops mistakes, not its owner.
 
 **What a writer can still do:** read what the read-only keys can see: flag settings, segment rules and identity overrides (check whether yours hold user identifiers such as emails), and push to `main` if branch protection allows it. Use branch protection or a ruleset on `main`, and limit who can bypass it.
 
 **Other points:**
 
 - **Fork pull requests get no secrets.** The examples run only `validate` for forks and skip `plan`.
-- **Drift is a backstop for what FlagOps manages.** A change to a flag's default on/off or value outside a reviewed merge, from the dashboard or from a misused key, shows up in the next drift check as an issue, archived flags included. Drift sees segment overrides on flags with a `segments` list and variant weights on flags with a `variants` list; it does not see identity overrides, segment rules, or environments with no flag file. With read-only keys it also can't see whether a flag is archived; run drift with the admin key from a scheduled job on `main` to catch that.
+- **Drift is a backstop for what FlagOps manages.** A change to a flag's default on/off or value outside a reviewed merge, from the dashboard or from a misused key, shows up in the next drift check as an issue, archived flags included. Drift sees segment overrides on flags with a `segments` list and variant weights on flags with a `variants` list; it does not see identity overrides or segment rules. It reports environments with no flag file, but with read-only keys only those it has a key for. With read-only keys it also can't see whether a flag is archived; run drift with the admin key from a scheduled job on `main` to catch that.
 - **Self-hosted runners belong on private repos.** On a public repo, a fork pull request can add a workflow that runs on the runner's machine. If you must (the [demo](https://github.com/Akash-016/flagops-demo) does, to reach a laptop), require approval for workflows from all outside contributors, and keep no other secrets on that machine: any job that reaches the runner can read them. If the runner's machine also hosts Flagsmith, as in the demo, a job on it can likely reach Flagsmith's database directly and skip every control above, so do this only for a demo.
 - **`stale` needs the admin key**, because only the Admin API reports when each flag last changed. Run it locally, not from pull requests.
 

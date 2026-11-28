@@ -18,6 +18,12 @@ const CODE_EXTENSIONS = new Set([
   ".c", ".h", ".cpp", ".hpp", ".html", ".json", ".yml", ".yaml", ".toml", ".env", ".properties",
 ]);
 
+// Dotenv files have no extension (.env) or another one (.env.local, .env.production).
+const isCode = (name: string) => {
+  const lower = name.toLowerCase();
+  return CODE_EXTENSIONS.has(path.extname(lower)) || lower === ".env" || lower.startsWith(".env.");
+};
+
 const MAX_FILE_BYTES = 1024 * 1024;
 
 async function* walk(root: string, dir: string, skip: Set<string>): AsyncGenerator<string> {
@@ -32,7 +38,7 @@ async function* walk(root: string, dir: string, skip: Set<string>): AsyncGenerat
     const rel = path.relative(root, full).split(path.sep).join("/");
     if (e.isDirectory()) {
       if (!SKIP_DIRS.has(e.name) && !skip.has(rel)) yield* walk(root, full, skip);
-    } else if (e.isFile() && CODE_EXTENSIONS.has(path.extname(e.name).toLowerCase()) && !skip.has(rel)) {
+    } else if (e.isFile() && isCode(e.name) && !skip.has(rel)) {
       yield full;
     }
   }

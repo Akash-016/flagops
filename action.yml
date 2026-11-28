@@ -42,11 +42,15 @@ inputs:
     required: false
     default: "true"
   skip-environments:
-    description: "Comma-separated environment names to leave out. The example production job uses it to apply every environment except the non-production ones, so a new environment waits for approval"
+    description: "Comma-separated environment names to leave out. The example production job uses it to apply every environment except the non-production ones, so a new environment waits for approval. In drift, it can also name a Flagsmith environment with no flag file, to leave it unmanaged"
     required: false
     default: ""
   environments:
     description: "Comma-separated environment names to include (default: all files)"
+    required: false
+    default: ""
+  non-production:
+    description: "For plan and validate: the apply workflow's comma-separated non-production list. Each name must have a flag file and must not look like production. plan then warns on every other environment with changes, since those wait for a reviewer"
     required: false
     default: ""
   comment:
@@ -96,6 +100,7 @@ runs:
         INPUT_DIR: ${{ inputs.dir }}
         INPUT_ENVIRONMENTS: ${{ inputs.environments }}
         INPUT_SKIP_ENVIRONMENTS: ${{ inputs.skip-environments }}
+        INPUT_NON_PRODUCTION: ${{ inputs.non-production }}
         INPUT_LATEST_ONLY: ${{ inputs.latest-only }}
         INPUT_ALLOW_PRODUCTION: ${{ inputs.allow-production }}
       run: |

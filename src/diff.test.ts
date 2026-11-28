@@ -402,3 +402,91 @@ describe("variant weights", () => {
     expect(variantProblems(want(), mvLive(undefined, { variantProblem: "x" }))).toEqual([]);
   });
 });
+
+describe("approval notes from the non-production list", () => {
+  const changed = diffEnvironment(wanted({ a: { enabled: true, value: null } }), live({ a: [false, null] }));
+  const env = (environment: string) => ({ ...changed, environment });
+  const list = ["Development", "Staging"];
+  const note = "Not in the non-production list, so these changes wait for a reviewer's approval.";
+
+  it("warns on every changed environment outside the list, whatever its name", () => {
+    const md = formatPlanMarkdown([env("Development"), env("staging"), env("QA"), env("Production")], undefined, [], list);
+    const section = (name: string) => md.slice(md.indexOf(`### <code>${name}</code>`)).split("\n### ")[0];
+    expect(section("QA")).toContain(note);
+    expect(section("Production")).toContain(note);
+    expect(section("Development")).not.toContain("[!WARNING]");
+    expect(section("staging")).not.toContain("[!WARNING]"); // names match in any case, as --env does
+    expect(md).not.toContain("Changes production.");
+    // Heading and order stay name-based.
+    expect(md).toContain("### <code>Production</code> (production)");
+    expect(md).not.toContain("<code>QA</code> (production)");
+    expect(md.indexOf("<code>Production</code> (production)")).toBeLessThan(md.indexOf("### <code>Development</code>"));
+  });
+
+  it("gives no warning to an environment without changes to apply", () => {
+    const untracked = { ...diffEnvironment(wanted({}), live({ old: [true, null] })), environment: "QA" };
+    expect(formatPlanMarkdown([untracked], undefined, [], list)).not.toContain("[!WARNING]");
+    expect(formatPlan([untracked], undefined, { nonProduction: list })).not.toContain("approval");
+  });
+
+  it("keeps the name-based warning when no list is given", () => {
+    const md = formatPlanMarkdown([env("QA"), env("Production")]);
+    expect(md).toContain("> Changes production. A reviewer must approve before they apply.");
+    expect(md.split("[!WARNING]")).toHaveLength(2); // only Production
+  });
+
+  it("says the same in the text plan, and nothing when apply prints it", () => {
+    const text = formatPlan([env("Development"), env("QA")], undefined, { nonProduction: list });
+    expect(text).toContain(`QA:\n  (${note})\n  ~ a: off -> on`);
+    expect(text).toContain("Development:\n  ~ a: off -> on");
+    const byName = formatPlan([env("QA"), env("Production")], undefined, {});
+    expect(byName).toContain("Production:\n  (Changes production. A reviewer must approve before they apply.)");
+    expect(byName).toContain("QA:\n  ~ a");
+    expect(formatPlan([env("Production")])).not.toContain("approve");
+  });
+});
+
+describe("planFailedMarkdown", () => {
+  it("shows a long first line, such as the non-production list check, in full", () => {
+    const reason = "No flag file for non-production environment(s) Staging: both apply jobs would fail after merge. " + "x".repeat(250) + " end";
+    expect(planFailedMarkdown(reason)).toContain(" end</pre>");
+  });
+});
+
+describe("drift hint for a missing flag file", () => {
+  it("quotes an environment name that needs it in the --skip-env hint", () => {
+    const plans = [{ environment: "Production EU", changes: [{ kind: "nofile" as const, flag: "" as const }] }];
+    expect(formatDrift(plans)).toContain('leave it unmanaged with --skip-env "Production EU" (Action input skip-environments)');
+    expect(formatDriftMarkdown(plans)).toContain("<code>--skip-env &#34;Production EU&#34;</code>");
+  });
+});
+
+describe("variant weights with the other change kinds", () => {
+  const mv: LiveFlags = new Map([
+    ["btn", { enabled: true, value: "blue", stateId: 9, featureId: 5, multivariate: true, variants: [{ optionId: 1, key: "green", percent: 30, id: 100 }] }],
+  ]);
+  const weightOnly = (environment: string) => ({ ...diffEnvironment(wanted({ btn: { enabled: true, value: "blue", variants: { green: 50 } } }), mv), environment });
+
+  it("marks an environment outside the non-production list whose only change is a weight", () => {
+    const list = ["Development"];
+    const md = formatPlanMarkdown([weightOnly("Development"), weightOnly("QA")], undefined, [], list);
+    const section = (name: string) => md.slice(md.indexOf(`### <code>${name}</code>`)).split("\n### ")[0];
+    expect(section("QA")).toContain("Not in the non-production list, so these changes wait for a reviewer's approval.");
+    expect(section("QA")).toContain("| ~ | <code>btn</code> variants | <code>green</code> 30% | **<code>green</code> 50%** |");
+    expect(section("Development")).not.toContain("[!WARNING]");
+    const text = formatPlan([weightOnly("QA")], undefined, { nonProduction: list });
+    expect(text).toContain("QA:\n  (Not in the non-production list, so these changes wait for a reviewer's approval.)\n  ~ btn: variants green 30% -> 50%");
+  });
+
+  it("reports a weight change and a missing flag file in one drift report", () => {
+    const plans = [weightOnly("Production"), { environment: "Stage", changes: [{ kind: "nofile" as const, flag: "" as const }] }];
+    expect(countDrift(plans)).toBe(2);
+    expect(countActions(plans)).toBe(1);
+    const text = formatDrift(plans);
+    expect(text).toContain("btn: Git says variants green 50%, Flagsmith has variants green 30% (variant weights changed outside Git)");
+    expect(text).toContain("(environment): Git says no flag file");
+    const md = formatDriftMarkdown(plans);
+    expect(md).toContain("| <code>btn</code> | variants <code>green</code> 50% |");
+    expect(md).toContain("| (environment) | no flag file |");
+  });
+});
