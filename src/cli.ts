@@ -360,12 +360,12 @@ program
     const project = await resolveProject(fs, opts.project);
     const plans = await buildPlans(adminSource(fs, project.id), opts.dir, opts.env, opts.skipEnv);
     // A job without an approval step must never reach production, even one added later under a
-    // new name ("Production EU"). Skipping environments ("everything except Production") implies it.
-    if (!opts.production || (opts.skipEnv?.length ?? 0) > 0) {
+    // new name ("Production EU").
+    if (!opts.production) {
       const prod = plans.filter((p) => isProduction(p.environment)).map((p) => p.environment);
       if (prod.length > 0) {
         throw new Error(
-          `${prod.join(", ")} looks like production, and this apply doesn't apply production (--no-production or --skip-env). Nothing changed. List it in the production job instead.`,
+          `${prod.join(", ")} looks like production, and this apply doesn't apply production (--no-production). Nothing changed. Leave it to the production job.`,
         );
       }
     }

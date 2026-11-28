@@ -34,7 +34,7 @@ inputs:
     required: false
     default: ""
   allow-production:
-    description: "For apply: false makes it refuse, changing nothing, if any environment it would apply looks like production. Set it on the job that has no approval step. skip-environments implies it"
+    description: "For apply: false makes it refuse, changing nothing, if any environment it would apply looks like production. Set it on the job that has no approval step"
     required: false
     default: "true"
   latest-only:
@@ -42,7 +42,7 @@ inputs:
     required: false
     default: "true"
   skip-environments:
-    description: "Comma-separated environment names to leave out, e.g. Production for the job that applies every other environment"
+    description: "Comma-separated environment names to leave out. The example production job uses it to apply every environment except the non-production ones, so a new environment waits for approval"
     required: false
     default: ""
   environments:

@@ -32188,11 +32188,11 @@ program2.command("apply").description("Make Flagsmith match the YAML files (neve
   const fs2 = client();
   const project = await resolveProject(fs2, opts.project);
   const plans = await buildPlans(adminSource(fs2, project.id), opts.dir, opts.env, opts.skipEnv);
-  if (!opts.production || (opts.skipEnv?.length ?? 0) > 0) {
+  if (!opts.production) {
     const prod = plans.filter((p) => isProduction(p.environment)).map((p) => p.environment);
     if (prod.length > 0) {
       throw new Error(
-        `${prod.join(", ")} looks like production, and this apply doesn't apply production (--no-production or --skip-env). Nothing changed. List it in the production job instead.`
+        `${prod.join(", ")} looks like production, and this apply doesn't apply production (--no-production). Nothing changed. Leave it to the production job.`
       );
     }
   }
