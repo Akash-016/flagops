@@ -25,8 +25,9 @@ export interface SetupOptions {
   environmentKeys: string[]; // read-only server-side keys, one per environment
   reviewers: string[]; // GitHub logins who may approve production
   approvals: number; // approvals a pull request to the default branch needs
-  // No reviewer other than the person running this. A solo maintainer can't approve their own
-  // pull request, so the ruleset then asks for no code owner review (and cli.ts defaults approvals to 0).
+  // No reviewer other than the person running this, and nobody else can write (see reviewMode).
+  // A solo maintainer can't approve their own pull request, so the ruleset then asks for no code
+  // owner review (and reviewMode defaults approvals to 0).
   solo: boolean;
   // Turn off "Allow administrators to bypass" on production. Only safe when someone other than
   // the person running this can approve: with self-review blocked, a sole owner could never deploy.
@@ -77,8 +78,47 @@ export function defaultBranch(gh: Gh, repo: string): string {
   return branch;
 }
 
+export interface BranchPolicy {
+  id: number;
+  name: string;
+  type?: string;
+}
+
+const isBranchPolicy = (p: BranchPolicy, branch: string) => p.name === branch && (p.type ?? "branch") === "branch";
+
+function listPolicies(gh: Gh, repo: string, name: string): BranchPolicy[] {
+  const r = api<{ branch_policies?: BranchPolicy[] } | undefined>(gh, "GET", `repos/${repo}/environments/${name}/deployment-branch-policies?per_page=100`);
+  return Array.isArray(r?.branch_policies) ? r.branch_policies : [];
+}
+
+// Deployment branch policies other than the default branch, which the environment step removes
+// (an old "master" or "*" policy would let another branch deploy). Read at plan time so the plan
+// can name them. An environment that doesn't exist yet (or can't be read) has none to remove.
+export function stalePolicies(gh: Gh, repo: string, name: string, branch: string): BranchPolicy[] {
+  try {
+    return listPolicies(gh, repo, name).filter((p) => !isBranchPolicy(p, branch));
+  } catch {
+    return [];
+  }
+}
+
+function policyTitle(stale: BranchPolicy[]): string {
+  if (stale.length === 0) return "";
+  const names = stale.map((p) => `"${p.name}"${p.type === "tag" ? " (tag)" : ""}`).join(", ");
+  return `, remove old deployment branch polic${stale.length === 1 ? "y" : "ies"} ${names}`;
+}
+
 // An environment limited to deployments from one branch, optionally with required reviewers.
-function environment(gh: Gh, repo: string, name: string, branch: string, reviewerIds: number[], blockAdminBypass?: boolean): void {
+// Removes the policies in `remove` (from the plan) once the default branch policy is in place.
+function environment(
+  gh: Gh,
+  repo: string,
+  name: string,
+  branch: string,
+  reviewerIds: number[],
+  blockAdminBypass?: boolean,
+  remove: BranchPolicy[] = [],
+): void {
   const body: Record<string, unknown> = {
     deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
   };
@@ -90,9 +130,16 @@ function environment(gh: Gh, repo: string, name: string, branch: string, reviewe
     body.prevent_self_review = true;
   }
   api(gh, "PUT", `repos/${repo}/environments/${name}`, body);
-  const policies = api<{ branch_policies: { name: string; type?: string }[] }>(gh, "GET", `repos/${repo}/environments/${name}/deployment-branch-policies`);
-  if (!policies.branch_policies.some((p) => p.name === branch && (p.type ?? "branch") === "branch")) {
+  const policies = listPolicies(gh, repo, name);
+  if (!policies.some((p) => isBranchPolicy(p, branch))) {
     api(gh, "POST", `repos/${repo}/environments/${name}/deployment-branch-policies`, { name: branch, type: "branch" });
+  }
+  // Only the planned ones, and only if they are still there, so a re-run removes nothing more.
+  const planned = new Set(remove.map((p) => p.id));
+  for (const p of policies) {
+    if (planned.has(p.id) && !isBranchPolicy(p, branch)) {
+      api(gh, "DELETE", `repos/${repo}/environments/${name}/deployment-branch-policies/${p.id}`);
+    }
   }
 }
 
@@ -123,9 +170,17 @@ export function rulesetBody(approvals: number, codeOwnerReview = true) {
   };
 }
 
+// Code owner review only in team mode, and not when the user turned review off with --approvals 0.
+export function codeOwnerReview(o: Pick<SetupOptions, "solo" | "approvals">): boolean {
+  return !o.solo && o.approvals > 0;
+}
+
 function rulesetTitle(o: SetupOptions, branch: string): string {
   const rest = `the "validate" check, no force-push or deletion`;
   const head = `Ruleset "${RULESET_NAME}" on the default branch (${branch}): `;
+  if (!o.solo && o.approvals === 0) {
+    return head + `pull requests need no approval and no code owner review (--approvals 0), although others can write here. Also ${rest}`;
+  }
   if (!o.solo) return head + `pull requests with ${o.approvals} approval${o.approvals === 1 ? "" : "s"} and code owner review, ${rest}`;
   if (o.approvals === 0) return head + `you're the only maintainer, so pull requests need no approval; add --reviewer <teammate> for real review. Also ${rest}`;
   return (
@@ -138,7 +193,9 @@ function rulesetTitle(o: SetupOptions, branch: string): string {
 export function planSetup(gh: Gh, o: SetupOptions): Step[] {
   const reviewerIds = () => o.reviewers.map((login) => api<{ id: number }>(gh, "GET", `users/${login}`).id);
   const branch = defaultBranch(gh, o.repo);
-  const ruleset = rulesetBody(o.approvals, !o.solo);
+  const ruleset = rulesetBody(o.approvals, codeOwnerReview(o));
+  const staleNonProd = stalePolicies(gh, o.repo, "non-production", branch);
+  const staleProd = stalePolicies(gh, o.repo, "production", branch);
   return [
     {
       title: `Variable FLAGSMITH_API_URL = ${o.apiUrl}`,
@@ -149,9 +206,9 @@ export function planSetup(gh: Gh, o: SetupOptions): Step[] {
       run: () => run(gh, ["secret", "set", "FLAGSMITH_ENVIRONMENT_KEYS", "--repo", o.repo], o.environmentKeys.join(" ")),
     },
     {
-      title: `Environment "non-production": deployments from ${branch} only, secret FLAGSMITH_ADMIN_KEY`,
+      title: `Environment "non-production": deployments from ${branch} only, secret FLAGSMITH_ADMIN_KEY` + policyTitle(staleNonProd),
       run: () => {
-        environment(gh, o.repo, "non-production", branch, []);
+        environment(gh, o.repo, "non-production", branch, [], undefined, staleNonProd);
         run(gh, ["secret", "set", "FLAGSMITH_ADMIN_KEY", "--env", "non-production", "--repo", o.repo], o.adminKey);
       },
     },
@@ -159,9 +216,10 @@ export function planSetup(gh: Gh, o: SetupOptions): Step[] {
       title:
         `Environment "production": deployments from ${branch} only, secret FLAGSMITH_ADMIN_KEY` +
         (o.reviewers.length > 0 ? `, required reviewers ${o.reviewers.join(", ")}, self-review blocked` : ", no reviewers (add --reviewer)") +
-        (o.blockAdminBypass ? ", no admin bypass" : ""),
+        (o.blockAdminBypass ? ", no admin bypass" : "") +
+        policyTitle(staleProd),
       run: () => {
-        environment(gh, o.repo, "production", branch, reviewerIds(), o.blockAdminBypass);
+        environment(gh, o.repo, "production", branch, reviewerIds(), o.blockAdminBypass, staleProd);
         run(gh, ["secret", "set", "FLAGSMITH_ADMIN_KEY", "--env", "production", "--repo", o.repo], o.adminKey);
       },
     },
@@ -174,6 +232,68 @@ export function planSetup(gh: Gh, o: SetupOptions): Step[] {
       },
     },
   ];
+}
+
+// Other people who can push to the repository (write, maintain or admin), read from its
+// collaborators. `error` says why the list couldn't be read (usually: only admins may read it).
+// Reads the first 100; any other writer among them is enough to call it a team.
+export function otherWriters(gh: Gh, repo: string, me: string): { others: string[]; error?: string } {
+  let list: unknown;
+  try {
+    list = api(gh, "GET", `repos/${repo}/collaborators?affiliation=all&per_page=100`);
+  } catch (err) {
+    return { others: [], error: (err as Error).message };
+  }
+  if (!Array.isArray(list)) return { others: [], error: "GitHub didn't return a list of collaborators" };
+  const others: string[] = [];
+  for (const c of list as { login?: unknown; permissions?: Record<string, unknown>; role_name?: unknown }[]) {
+    if (!c || typeof c.login !== "string" || c.login.toLowerCase() === me.toLowerCase()) continue;
+    const p = c.permissions ?? {};
+    const role = typeof c.role_name === "string" ? c.role_name.toLowerCase() : "";
+    if (p.push === true || p.maintain === true || p.admin === true || ["write", "maintain", "admin"].includes(role)) others.push(c.login);
+  }
+  return { others };
+}
+
+export interface ReviewMode {
+  solo: boolean; // nobody else can review: no code owner review, approvals default to 0
+  blockAdminBypass: boolean; // a production reviewer other than me exists
+  approvals: number;
+  notes: string[];
+}
+
+// Team or solo. Solo only when no --reviewer names someone else and nobody else can write to the
+// repository. If the collaborators couldn't be read, assume a team: that is the safe side.
+// Admin bypass on production stays tied to --reviewer, or the owner could be locked out of it.
+export function reviewMode(me: string, reviewers: string[], givenApprovals: number | undefined, writers: { others: string[]; error?: string }): ReviewMode {
+  const notes: string[] = [];
+  const blockAdminBypass = reviewers.some((r) => r.replace(/^@/, "").toLowerCase() !== me.toLowerCase());
+  const solo = !blockAdminBypass && !writers.error && writers.others.length === 0;
+  const approvals = givenApprovals ?? (solo ? 0 : 1);
+  const review = `${approvals} approval${approvals === 1 ? "" : "s"}${approvals > 0 ? " and code owner review" : ""}`;
+  if (!blockAdminBypass && writers.error) {
+    notes.push(`Couldn't read who else can write to the repository (${writers.error}), so assuming a team repository: pull requests need ${review}.`);
+  } else if (!blockAdminBypass && writers.others.length > 0) {
+    notes.push(`Others can write to this repository (${writers.others.join(", ")}), so it is set up as a team repository: pull requests need ${review}.`);
+  }
+  if (!solo && approvals === 0) notes.push("--approvals 0: pull requests to the default branch won't need anyone's review, although others can write here.");
+  return { solo, blockAdminBypass, approvals, notes };
+}
+
+// True when .github/CODEOWNERS gives the .github/ folder only to `me`. With code owner review on,
+// nobody could then approve a pull request that changes workflows (GitHub blocks self-approval).
+export function codeownersOnlyMe(text: string, me: string): boolean {
+  const owners: string[] = [];
+  let found = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.replace(/(^|\s)#.*$/, "").trim();
+    if (!line) continue;
+    const [pattern, ...rest] = line.split(/\s+/);
+    if (!/^\/?\.github(\/|$)/.test(pattern) || rest.length === 0) continue;
+    found = true;
+    owners.push(...rest.map((o) => o.replace(/^@/, "").toLowerCase()));
+  }
+  return found && owners.every((o) => o === me.toLowerCase());
 }
 
 // Runs the steps in order and stops at the first failure. Steps are safe to repeat.

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { mkdir, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { Command } from "commander";
 import { getApiUrl, getConfig, getEnvironmentKeys } from "./config.js";
@@ -27,7 +28,7 @@ import { adminSource, buildPlans, findStaleFlagFiles, keySource, removeStaleFlag
 import { applyPlans } from "./apply.js";
 import { checklist, githubRepo, writeRepoFiles, writeWorkflows } from "./init.js";
 import { fileURLToPath } from "node:url";
-import { ensureServerKeys, planSetup, realGh, runSetup } from "./setup.js";
+import { codeOwnerReview, codeownersOnlyMe, ensureServerKeys, otherWriters, planSetup, realGh, reviewMode, runSetup } from "./setup.js";
 import { spawnSync } from "node:child_process";
 
 for (const method of ["log", "error"] as const) {
@@ -99,7 +100,7 @@ program
   .option("--repo <owner/name>", "GitHub repository (default: this folder's origin remote)")
   .option("-p, --project <id-or-name>", "Flagsmith project")
   .option("--reviewer <login>", "GitHub user who may approve production (repeat for more)", collect)
-  .option("--approvals <n>", "approvals a pull request to the default branch needs (default: 1 with a teammate reviewer, 0 when you're the only maintainer)")
+  .option("--approvals <n>", "approvals a pull request to the default branch needs (default: 1 when a teammate reviewer is given or others can write to the repo, 0 when you're the only one)")
   .option("--create-keys", "create the read-only server-side keys in Flagsmith (otherwise FLAGSMITH_ENVIRONMENT_KEYS is used)")
   .option("-y, --yes", "don't ask for confirmation")
   .action(async (opts: { repo?: string; project?: string; reviewer?: string[]; approvals?: string; createKeys?: boolean; yes?: boolean }) => {
@@ -136,13 +137,26 @@ program
       console.log("Note: you're the only reviewer, and self-review is blocked, so you can't approve your own production changes. Add a teammate with --reviewer.");
     }
 
-    const blockAdminBypass = reviewers.some((r) => r.toLowerCase() !== me.toLowerCase());
-    // Same test as blockAdminBypass: without a teammate, nobody can approve your pull requests.
-    const solo = !blockAdminBypass;
-    const approvals = givenApprovals ?? (solo ? 0 : 1);
+    // Team unless nobody else can review or write; production admin bypass follows --reviewer only.
+    const writers = otherWriters(realGh, repo, me);
+    const mode = reviewMode(me, reviewers, givenApprovals, writers);
+    for (const note of mode.notes) console.log(`Note: ${note}`);
+    const { solo, blockAdminBypass, approvals } = mode;
     const steps = planSetup(realGh, { repo, apiUrl, adminKey, environmentKeys, reviewers, approvals, blockAdminBypass, solo });
     console.log(`\nPlan for ${repo}:`);
     for (const step of steps) console.log(`  - ${step.title}`);
+    // The local CODEOWNERS only matters when this folder is the repository being set up.
+    if (codeOwnerReview(mode) && githubRepo(remote)?.toLowerCase() === repo.toLowerCase()) {
+      const teammate = reviewers.find((r) => r.toLowerCase() !== me.toLowerCase()) ?? writers.others[0] ?? "teammate";
+      const codeowners = path.join(".github", "CODEOWNERS");
+      const text = existsSync(codeowners) ? readFileSync(codeowners, "utf8") : "";
+      if (codeownersOnlyMe(text, me)) {
+        console.log(
+          `\nWarning: .github/CODEOWNERS names only you (@${me}) for /.github/, and code owner review will be on, so nobody can approve ` +
+            `your workflow changes. Add a teammate to that line (for example /.github/ @${me} @${teammate.replace(/^@/, "")}) and commit it.`,
+        );
+      }
+    }
     if (!opts.yes) {
       if (!process.stdin.isTTY) throw new Error("Not asking for confirmation without a terminal. Use --yes.");
       const rl = createInterface({ input: process.stdin, output: process.stdout });

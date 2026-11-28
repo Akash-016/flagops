@@ -82,11 +82,11 @@ npx github:Akash-016/flagops#v1 apply    # make the change (asks first)
 **5. Set up the GitHub Action for your team** (a few minutes with `setup-github`; 45–90 minutes by hand) in the repo that holds your `flags/` folder
 
 ```bash
-npx github:Akash-016/flagops#v1 init                                          # Development and Staging apply without approval
+npx github:Akash-016/flagops#v1 init --reviewer your-teammate                 # Development and Staging apply without approval
 npx github:Akash-016/flagops#v1 init --non-production "Development, Staging, QA"  # your own list (or --dir for another folder)
 ```
 
-`init` writes the four [example workflows](examples/workflows) into `.github/workflows/`, adjusted to your folder and non-production environments. It also writes `.github/CODEOWNERS` if you have none (for an organization, a placeholder to fill in with `@org/team`, because GitHub ignores a bare `@org`), adds `.env` to `.gitignore`, and prints the steps below with links to your repository's settings pages. The listed non-production environments apply without approval; every other environment, including ones you add later, waits for a reviewer.
+`init` writes the four [example workflows](examples/workflows) into `.github/workflows/`, adjusted to your folder and non-production environments. It also writes `.github/CODEOWNERS` if you have none, naming you and each `--reviewer` for `/.github/` (leave `--reviewer` out only if you work alone; for an organization, a placeholder to fill in with `@org/team`, because GitHub ignores a bare `@org`), adds `.env` to `.gitignore`, and prints the steps below with links to your repository's settings pages. The listed non-production environments apply without approval; every other environment, including ones you add later, waits for a reviewer.
 
 **Or let FlagOps do the GitHub settings** with the [GitHub CLI](https://cli.github.com) (`gh auth login` first, with admin rights on the repo):
 
@@ -94,7 +94,7 @@ npx github:Akash-016/flagops#v1 init --non-production "Development, Staging, QA"
 npx github:Akash-016/flagops#v1 setup-github --create-keys --reviewer your-teammate
 ```
 
-It shows its plan and asks before changing anything. With `--create-keys` it reuses the read-only "flagops-ci" keys in Flagsmith when it can see them, and creates the rest. Then it sets the variable, both secrets, both environments limited to the repository's default branch, the production reviewers with self-review blocked, and a ruleset on the default branch. With a teammate reviewer, the ruleset needs 1 approval and code owner review (`--approvals` changes the number). If you are the only maintainer, it asks for no approval and no code owner review, so you can still merge, and it leaves admin bypass on, so you are never locked out of Production. Running it again updates the same settings instead of adding copies. Left for you: run `init` first if you haven't (for `CODEOWNERS`), then the first `flagops pull`.
+It shows its plan and asks before changing anything. With `--create-keys` it reuses the read-only "flagops-ci" keys in Flagsmith when it can see them, and creates the rest. Then it sets the variable, both secrets, both environments limited to the repository's default branch, the production reviewers with self-review blocked, and a ruleset on the default branch. If you name a teammate with `--reviewer`, or anyone else has write access to the repository, the ruleset needs 1 approval and code owner review (`--approvals` changes the number; `--approvals 0` turns review off, with a note). If it can't read the repository's collaborators, it assumes a team. Only when nobody else can write does it ask for no approval and no code owner review, so you can still merge. Admin bypass on Production stays on unless a `--reviewer` other than you can approve, so you are never locked out of it. In team mode it warns when `.github/CODEOWNERS` names only you for `/.github/`, because then nobody can approve your workflow changes. It also removes deployment branch policies other than the default branch from both environments, and names them in the plan. Running it again updates the same settings instead of adding copies. Left for you: run `init` first if you haven't (for `CODEOWNERS`), then the first `flagops pull`.
 
 Or do it by hand:
 
