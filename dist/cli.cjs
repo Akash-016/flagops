@@ -31863,6 +31863,33 @@ function describeAction(c) {
 var import_promises3 = require("node:fs/promises");
 var import_node_path4 = __toESM(require("node:path"), 1);
 var WORKFLOWS = ["flagops-validate.yml", "flagops-plan.yml", "flagops-apply.yml", "flagops-drift.yml"];
+var DEFAULT_NON_PRODUCTION = ["Development", "Staging"];
+function defaultNonProduction(envNames) {
+  return sortByEnvironment(envNames.filter((name) => !isProduction(name)).map((environment2) => ({ environment: environment2 }))).map((e) => e.environment);
+}
+async function pickNonProduction(dir, read = readFlagFiles) {
+  const fallback = (why) => ({
+    list: DEFAULT_NON_PRODUCTION,
+    note: `Non-production list: ${DEFAULT_NON_PRODUCTION.join(", ")} (the default; ${why}).`
+  });
+  const names = await (0, import_promises3.readdir)(dir).then(
+    (all) => all.filter((n) => /\.ya?ml$/i.test(n)),
+    () => []
+  );
+  if (names.length === 0) {
+    return fallback(`no flag files in ${dir}/. Run flagops pull first to pick the list from them, or pass --non-production`);
+  }
+  let files;
+  try {
+    files = await read(dir);
+  } catch (err) {
+    const first = (err instanceof Error ? err.message : String(err)).split("\n")[0];
+    return fallback(`couldn't read the flag files in ${dir}/: ${first}`);
+  }
+  const list = defaultNonProduction(files.map((f) => f.environment));
+  if (list.length === 0) return fallback(`every flag file in ${dir}/ looks like production`);
+  return { list, note: `Non-production list from ${dir}/: ${list.join(", ")}` };
+}
 var YAML_WORDS = /^(null|true|false|yes|no|on|off|y|n|~)$/i;
 var yamlValue = (s) => /^[A-Za-z][A-Za-z0-9_.-]*$/.test(s) && !YAML_WORDS.test(s) ? s : JSON.stringify(s);
 function customize(template, opts) {
@@ -31969,9 +31996,10 @@ function checklist(opts, repo) {
     "     gh secret set FLAGSMITH_ADMIN_KEY --env production",
     `   On "production" also add Required reviewers, turn on Prevent self-review, and turn off Allow administrators to bypass.`,
     `4. A ruleset on ${opts.branch} (${repo ? `${settings}/rules` : "Settings -> Rules"}): require a pull request, the "validate" check, and code owner review for /.github/ (init wrote .github/CODEOWNERS if it could tell your GitHub owner; commit it).`,
+    "   Working alone: 0 approvals and no code owner review, or you can't merge.",
     `5. Export your flags and commit them: flagops pull --dir ${opts.dir}`,
     "",
-    `The apply workflow applies ${opts.nonProduction.join(", ")} without approval and every other environment after a reviewer approves. To change that list, edit both jobs and the non-production line in the plan and validate workflows (or run init again with --non-production --force).`,
+    `The apply workflow applies ${opts.nonProduction.join(", ")} without approval and every other environment after a reviewer approves. To change that list, edit both jobs and the non-production line in the plan and validate workflows (or run init again with --non-production --force). validate and plan fail if a listed name has no flag file.`,
     "GitHub plans: in private repositories, environments need GitHub Pro, Team or Enterprise, and required reviewers need Enterprise. On GitHub Free, use a public repository."
   ].join("\n");
 }
@@ -32249,8 +32277,18 @@ async function resolveProject(fs2, wanted) {
     `Several projects found. Pick one with --project: ${projects.map((p) => `${p.id} (${p.name})`).join(", ")}`
   );
 }
-program2.command("init").description("Add the FlagOps GitHub workflows to this repo and list the setup steps left to do").option("-d, --dir <dir>", "folder for the flag files", "flags").option("--non-production <names>", "comma-separated environments applied without approval; every other one waits for a reviewer", "Development, Staging").option("--force", "overwrite workflow files that already exist").option("--branch <name>", "branch that apply runs on (default: the remote's default branch, else main)").option("--reviewer <login>", "teammate who also reviews workflow changes, added to CODEOWNERS (repeat for more)", collect).action(async (opts) => {
-  const nonProduction = opts.nonProduction.split(",").map((e) => e.trim()).filter(Boolean);
+program2.command("init").description("Add the FlagOps GitHub workflows to this repo and list the setup steps left to do").option("-d, --dir <dir>", "folder for the flag files", "flags").option(
+  "--non-production <names>",
+  "comma-separated environments applied without approval; every other one waits for a reviewer (default: the non-production environments in the flag files, else Development, Staging)"
+).option("--force", "overwrite workflow files that already exist").option("--branch <name>", "branch that apply runs on (default: the remote's default branch, else main)").option("--reviewer <login>", "teammate who also reviews workflow changes, added to CODEOWNERS (repeat for more)", collect).action(async (opts) => {
+  let nonProduction;
+  if (opts.nonProduction === void 0) {
+    const picked = await pickNonProduction(opts.dir);
+    console.log(picked.note);
+    nonProduction = picked.list;
+  } else {
+    nonProduction = opts.nonProduction.split(",").map((e) => e.trim()).filter(Boolean);
+  }
   if (nonProduction.length === 0) throw new Error("--non-production needs at least one environment name");
   const prodLike = nonProduction.filter(isProduction);
   if (prodLike.length > 0) throw new Error(`${prodLike.join(", ")} looks like production; it must not be applied without approval.`);
@@ -32299,7 +32337,7 @@ program2.command("setup-github").description("Set up the GitHub side for this re
   if (!me) throw new Error("Couldn't read your GitHub login (gh api user). Check gh auth status and try again.");
   if (reviewers.length === 0) console.log("Note: no --reviewer given, so production won't wait for an approval.");
   if (reviewers.length === 1 && reviewers[0].toLowerCase() === me.toLowerCase()) {
-    console.log("Note: you're the only reviewer, and self-review is blocked, so you can't approve your own production changes. Add a teammate with --reviewer.");
+    console.log("Note: you're the only reviewer, and self-review is blocked, so you can't approve your own production changes. Production still pauses, and you can release it as admin, since admin bypass stays on. Add a teammate with --reviewer later and run this again to require their approval.");
   }
   const writers = otherWriters(realGh, repo, me);
   const mode = reviewMode(me, reviewers, givenApprovals, writers);

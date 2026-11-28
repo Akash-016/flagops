@@ -1,8 +1,11 @@
 // flagops init: put the four example workflows into a repo, adjusted to its flag folder and
 // non-production environments, and list the GitHub settings that are left to do by hand.
 
-import { access, mkdir, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { isProduction, sortByEnvironment } from "./diff.js";
+import type { FlagFile } from "./flagfile.js";
+import { readFlagFiles } from "./state.js";
 
 export const WORKFLOWS = ["flagops-validate.yml", "flagops-plan.yml", "flagops-apply.yml", "flagops-drift.yml"];
 
@@ -13,6 +16,43 @@ export interface InitOptions {
   nonProduction: string[];
   branch: string; // the branch apply runs on (the repository's default branch)
   force: boolean; // overwrite workflow files that already exist
+}
+
+export const DEFAULT_NON_PRODUCTION = ["Development", "Staging"];
+
+// The environments that are not production-like, in the order changes flow (development, then
+// staging, each group alphabetical). Empty when every name looks like production.
+export function defaultNonProduction(envNames: string[]): string[] {
+  return sortByEnvironment(envNames.filter((name) => !isProduction(name)).map((environment) => ({ environment }))).map((e) => e.environment);
+}
+
+// The non-production list init uses when --non-production isn't given: the non-production
+// environments of the flag files in dir, else DEFAULT_NON_PRODUCTION. note says which, and why.
+export async function pickNonProduction(
+  dir: string,
+  read: (dir: string) => Promise<FlagFile[]> = readFlagFiles,
+): Promise<{ list: string[]; note: string }> {
+  const fallback = (why: string) => ({
+    list: DEFAULT_NON_PRODUCTION,
+    note: `Non-production list: ${DEFAULT_NON_PRODUCTION.join(", ")} (the default; ${why}).`,
+  });
+  const names = await readdir(dir).then(
+    (all) => all.filter((n) => /\.ya?ml$/i.test(n)),
+    () => [],
+  );
+  if (names.length === 0) {
+    return fallback(`no flag files in ${dir}/. Run flagops pull first to pick the list from them, or pass --non-production`);
+  }
+  let files: FlagFile[];
+  try {
+    files = await read(dir);
+  } catch (err) {
+    const first = (err instanceof Error ? err.message : String(err)).split("\n")[0];
+    return fallback(`couldn't read the flag files in ${dir}/: ${first}`);
+  }
+  const list = defaultNonProduction(files.map((f) => f.environment));
+  if (list.length === 0) return fallback(`every flag file in ${dir}/ looks like production`);
+  return { list, note: `Non-production list from ${dir}/: ${list.join(", ")}` };
 }
 
 // YAML-safe: plain words stay as they are, anything else is quoted.
@@ -155,9 +195,10 @@ export function checklist(opts: InitOptions, repo?: string): string {
     "     gh secret set FLAGSMITH_ADMIN_KEY --env production",
     `   On "production" also add Required reviewers, turn on Prevent self-review, and turn off Allow administrators to bypass.`,
     `4. A ruleset on ${opts.branch} (${repo ? `${settings}/rules` : "Settings -> Rules"}): require a pull request, the "validate" check, and code owner review for /.github/ (init wrote .github/CODEOWNERS if it could tell your GitHub owner; commit it).`,
+    "   Working alone: 0 approvals and no code owner review, or you can't merge.",
     `5. Export your flags and commit them: flagops pull --dir ${opts.dir}`,
     "",
-    `The apply workflow applies ${opts.nonProduction.join(", ")} without approval and every other environment after a reviewer approves. To change that list, edit both jobs and the non-production line in the plan and validate workflows (or run init again with --non-production --force).`,
+    `The apply workflow applies ${opts.nonProduction.join(", ")} without approval and every other environment after a reviewer approves. To change that list, edit both jobs and the non-production line in the plan and validate workflows (or run init again with --non-production --force). validate and plan fail if a listed name has no flag file.`,
     "GitHub plans: in private repositories, environments need GitHub Pro, Team or Enterprise, and required reviewers need Enterprise. On GitHub Free, use a public repository.",
   ].join("\n");
 }

@@ -68,7 +68,7 @@ jobs:
         with:
           command: plan
           skip-environments: Development, Staging # everything else, including environments added later
-          non-production: Development, Staging # marks each of them as waiting for approval
+          non-production: Development, Staging # the same list; every environment not in it is marked as waiting for approval
           comment: "false"
           api-url: ${{ vars.FLAGSMITH_API_URL }}
           admin-key: ${{ secrets.FLAGSMITH_ADMIN_KEY }}

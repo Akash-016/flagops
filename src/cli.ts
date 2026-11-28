@@ -26,7 +26,7 @@ import { findReferences } from "./references.js";
 import { findStaleFlags, formatStale, formatStaleMarkdown } from "./stale.js";
 import { adminSource, buildPlans, findStaleFlagFiles, keySource, removeStaleFlagFiles, staleFlagFileWarning, readFlagFiles, type LiveSource } from "./state.js";
 import { applyPlans } from "./apply.js";
-import { checklist, githubRepo, writeRepoFiles, writeWorkflows } from "./init.js";
+import { checklist, githubRepo, pickNonProduction, writeRepoFiles, writeWorkflows } from "./init.js";
 import { fileURLToPath } from "node:url";
 import { codeOwnerReview, codeownersOnlyMe, ensureServerKeys, otherWriters, planSetup, realGh, reviewMode, runSetup } from "./setup.js";
 import { spawnSync } from "node:child_process";
@@ -68,12 +68,22 @@ program
   .command("init")
   .description("Add the FlagOps GitHub workflows to this repo and list the setup steps left to do")
   .option("-d, --dir <dir>", "folder for the flag files", "flags")
-  .option("--non-production <names>", "comma-separated environments applied without approval; every other one waits for a reviewer", "Development, Staging")
+  .option(
+    "--non-production <names>",
+    "comma-separated environments applied without approval; every other one waits for a reviewer (default: the non-production environments in the flag files, else Development, Staging)",
+  )
   .option("--force", "overwrite workflow files that already exist")
   .option("--branch <name>", "branch that apply runs on (default: the remote's default branch, else main)")
   .option("--reviewer <login>", "teammate who also reviews workflow changes, added to CODEOWNERS (repeat for more)", collect)
-  .action(async (opts: { dir: string; nonProduction: string; force?: boolean; branch?: string; reviewer?: string[] }) => {
-    const nonProduction = opts.nonProduction.split(",").map((e) => e.trim()).filter(Boolean);
+  .action(async (opts: { dir: string; nonProduction?: string; force?: boolean; branch?: string; reviewer?: string[] }) => {
+    let nonProduction: string[];
+    if (opts.nonProduction === undefined) {
+      const picked = await pickNonProduction(opts.dir);
+      console.log(picked.note);
+      nonProduction = picked.list;
+    } else {
+      nonProduction = opts.nonProduction.split(",").map((e) => e.trim()).filter(Boolean);
+    }
     if (nonProduction.length === 0) throw new Error("--non-production needs at least one environment name");
     const prodLike = nonProduction.filter(isProduction);
     if (prodLike.length > 0) throw new Error(`${prodLike.join(", ")} looks like production; it must not be applied without approval.`);
@@ -135,7 +145,7 @@ program
     if (!me) throw new Error("Couldn't read your GitHub login (gh api user). Check gh auth status and try again.");
     if (reviewers.length === 0) console.log("Note: no --reviewer given, so production won't wait for an approval.");
     if (reviewers.length === 1 && reviewers[0].toLowerCase() === me.toLowerCase()) {
-      console.log("Note: you're the only reviewer, and self-review is blocked, so you can't approve your own production changes. Add a teammate with --reviewer.");
+      console.log("Note: you're the only reviewer, and self-review is blocked, so you can't approve your own production changes. Production still pauses, and you can release it as admin, since admin bypass stays on. Add a teammate with --reviewer later and run this again to require their approval.");
     }
 
     // Team unless nobody else can review or write; production admin bypass follows --reviewer only.
