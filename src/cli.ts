@@ -66,10 +66,14 @@ program
   .command("init")
   .description("Add the FlagOps GitHub workflows to this repo and list the setup steps left to do")
   .option("-d, --dir <dir>", "folder for the flag files", "flags")
-  .option("--production <name>", "name of your production environment in Flagsmith", "Production")
+  .option("--non-production <names>", "comma-separated environments applied without approval; every other one waits for a reviewer", "Development, Staging")
   .option("--force", "overwrite workflow files that already exist")
-  .action(async (opts: { dir: string; production: string; force?: boolean }) => {
-    const options = { dir: opts.dir, production: opts.production, force: Boolean(opts.force) };
+  .action(async (opts: { dir: string; nonProduction: string; force?: boolean }) => {
+    const nonProduction = opts.nonProduction.split(",").map((e) => e.trim()).filter(Boolean);
+    if (nonProduction.length === 0) throw new Error("--non-production needs at least one environment name");
+    const prodLike = nonProduction.filter(isProduction);
+    if (prodLike.length > 0) throw new Error(`${prodLike.join(", ")} looks like production; it must not be applied without approval.`);
+    const options = { dir: opts.dir, nonProduction, force: Boolean(opts.force) };
     // The example workflows ship with FlagOps, next to dist/.
     const here = typeof __dirname === "string" ? __dirname : path.dirname(fileURLToPath(import.meta.url));
     const { written, kept } = await writeWorkflows(".", path.resolve(here, "..", "examples", "workflows"), options);

@@ -1,5 +1,5 @@
 // flagops init: put the four example workflows into a repo, adjusted to its flag folder and
-// production environment name, and list the GitHub settings that are left to do by hand.
+// non-production environments, and list the GitHub settings that are left to do by hand.
 
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -8,7 +8,9 @@ export const WORKFLOWS = ["flagops-validate.yml", "flagops-plan.yml", "flagops-a
 
 export interface InitOptions {
   dir: string; // folder with the flag files
-  production: string; // name of the production environment in Flagsmith
+  // Environments applied without approval. Every other environment (production, and any added
+  // later) is applied by the job that waits for a reviewer.
+  nonProduction: string[];
   force: boolean; // overwrite workflow files that already exist
 }
 
@@ -17,8 +19,10 @@ const yamlValue = (s: string) => (/^[A-Za-z0-9_.-]+$/.test(s) ? s : JSON.stringi
 
 export function customize(template: string, opts: InitOptions): string {
   let s = template.replace(/^# Copy to \.github\/workflows\/ in the repo that holds your flag files\.\n/, "# Written by flagops init.\n");
-  if (opts.production !== "Production") {
-    s = s.replace(/^(\s+environments:) Production\b/gm, (_, key: string) => `${key} ${yamlValue(opts.production)}`);
+  const list = opts.nonProduction.join(", ");
+  if (list !== "Development, Staging") {
+    // The same list in both jobs: applied by one, left out by the other.
+    s = s.replace(/^(\s+(?:skip-)?environments:) Development, Staging\b/gm, (_, key: string) => `${key} ${yamlValue(list)}`);
   }
   if (opts.dir !== "flags") {
     s = s.replace(/"flags\/\*\*"/g, () => JSON.stringify(`${opts.dir}/**`));
@@ -125,7 +129,6 @@ export function githubRepo(remoteUrl: string): string | undefined {
 
 export function checklist(opts: InitOptions, repo?: string): string {
   const settings = repo ? `https://github.com/${repo}/settings` : "your repository's Settings";
-  const prod = opts.production;
   return [
     "Left to do in GitHub. The quickest way: flagops setup-github --create-keys --reviewer <teammate>",
     "Or by hand (45-90 minutes; the README's quick start has details):",
@@ -141,7 +144,7 @@ export function checklist(opts: InitOptions, repo?: string): string {
     `4. A ruleset on main (${repo ? `${settings}/rules` : "Settings -> Rules"}): require a pull request, the "validate" check, and code owner review for /.github/.`,
     `5. Export your flags and commit them: flagops pull --dir ${opts.dir}`,
     "",
-    `The apply workflow treats "${prod}" as production. Edit the environments list of its non-production job to match yours.`,
+    `The apply workflow applies ${opts.nonProduction.join(", ")} without approval and every other environment after a reviewer approves. To change that list, edit both jobs (or run init again with --non-production --force).`,
     "GitHub plans: in private repositories, environments need GitHub Pro, Team or Enterprise, and required reviewers need Enterprise. On GitHub Free, use a public repository.",
   ].join("\n");
 }

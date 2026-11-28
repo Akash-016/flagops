@@ -31786,8 +31786,9 @@ var WORKFLOWS = ["flagops-validate.yml", "flagops-plan.yml", "flagops-apply.yml"
 var yamlValue = (s) => /^[A-Za-z0-9_.-]+$/.test(s) ? s : JSON.stringify(s);
 function customize(template, opts) {
   let s = template.replace(/^# Copy to \.github\/workflows\/ in the repo that holds your flag files\.\n/, "# Written by flagops init.\n");
-  if (opts.production !== "Production") {
-    s = s.replace(/^(\s+environments:) Production\b/gm, (_, key) => `${key} ${yamlValue(opts.production)}`);
+  const list = opts.nonProduction.join(", ");
+  if (list !== "Development, Staging") {
+    s = s.replace(/^(\s+(?:skip-)?environments:) Development, Staging\b/gm, (_, key) => `${key} ${yamlValue(list)}`);
   }
   if (opts.dir !== "flags") {
     s = s.replace(/"flags\/\*\*"/g, () => JSON.stringify(`${opts.dir}/**`));
@@ -31869,7 +31870,6 @@ function githubRepo(remoteUrl) {
 }
 function checklist(opts, repo) {
   const settings = repo ? `https://github.com/${repo}/settings` : "your repository's Settings";
-  const prod = opts.production;
   return [
     "Left to do in GitHub. The quickest way: flagops setup-github --create-keys --reviewer <teammate>",
     "Or by hand (45-90 minutes; the README's quick start has details):",
@@ -31885,7 +31885,7 @@ function checklist(opts, repo) {
     `4. A ruleset on main (${repo ? `${settings}/rules` : "Settings -> Rules"}): require a pull request, the "validate" check, and code owner review for /.github/.`,
     `5. Export your flags and commit them: flagops pull --dir ${opts.dir}`,
     "",
-    `The apply workflow treats "${prod}" as production. Edit the environments list of its non-production job to match yours.`,
+    `The apply workflow applies ${opts.nonProduction.join(", ")} without approval and every other environment after a reviewer approves. To change that list, edit both jobs (or run init again with --non-production --force).`,
     "GitHub plans: in private repositories, environments need GitHub Pro, Team or Enterprise, and required reviewers need Enterprise. On GitHub Free, use a public repository."
   ].join("\n");
 }
@@ -32088,8 +32088,12 @@ async function resolveProject(fs2, wanted) {
     `Several projects found. Pick one with --project: ${projects.map((p) => `${p.id} (${p.name})`).join(", ")}`
   );
 }
-program2.command("init").description("Add the FlagOps GitHub workflows to this repo and list the setup steps left to do").option("-d, --dir <dir>", "folder for the flag files", "flags").option("--production <name>", "name of your production environment in Flagsmith", "Production").option("--force", "overwrite workflow files that already exist").action(async (opts) => {
-  const options = { dir: opts.dir, production: opts.production, force: Boolean(opts.force) };
+program2.command("init").description("Add the FlagOps GitHub workflows to this repo and list the setup steps left to do").option("-d, --dir <dir>", "folder for the flag files", "flags").option("--non-production <names>", "comma-separated environments applied without approval; every other one waits for a reviewer", "Development, Staging").option("--force", "overwrite workflow files that already exist").action(async (opts) => {
+  const nonProduction = opts.nonProduction.split(",").map((e) => e.trim()).filter(Boolean);
+  if (nonProduction.length === 0) throw new Error("--non-production needs at least one environment name");
+  const prodLike = nonProduction.filter(isProduction);
+  if (prodLike.length > 0) throw new Error(`${prodLike.join(", ")} looks like production; it must not be applied without approval.`);
+  const options = { dir: opts.dir, nonProduction, force: Boolean(opts.force) };
   const here = typeof __dirname === "string" ? __dirname : import_node_path5.default.dirname((0, import_node_url.fileURLToPath)(import_meta.url));
   const { written, kept } = await writeWorkflows(".", import_node_path5.default.resolve(here, "..", "examples", "workflows"), options);
   for (const name of written) console.log(`  wrote .github/workflows/${name}`);

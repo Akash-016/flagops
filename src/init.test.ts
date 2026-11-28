@@ -6,7 +6,7 @@ import YAML from "yaml";
 import { checklist, customize, githubOwnerType, githubRepo, WORKFLOWS, writeRepoFiles, writeWorkflows } from "./init.js";
 
 const templates = path.resolve(import.meta.dirname, "..", "examples", "workflows");
-const opts = { dir: "flags", production: "Production", force: false };
+const opts = { dir: "flags", nonProduction: ["Development", "Staging"], force: false };
 
 describe("flagops init", () => {
   it("writes the four example workflows, and keeps existing ones unless forced", async () => {
@@ -23,12 +23,12 @@ describe("flagops init", () => {
 
   it("adjusts the flag folder and production name, and the result is still valid YAML", () => {
     const apply = readFileSync(path.join(templates, "flagops-apply.yml"), "utf8");
-    const out = customize(apply, { dir: "config/flags", production: "Prod EU", force: false });
-    expect(out).toContain('environments: "Prod EU"');
-    expect(out).toContain("environments: Development, Staging");
+    const out = customize(apply, { dir: "config/flags", nonProduction: ["Dev", "QA"], force: false });
+    expect(out).toContain("  environments: \"Dev, QA\"");
+    expect(out).toContain("skip-environments: \"Dev, QA\"");
+    expect(out).not.toContain("Development, Staging");
     expect(out).toContain('allow-production: "false"');
     expect(out).toContain('- "config/flags/**"');
-    expect(out).not.toMatch(/environments: Production\b/);
     const workflow = YAML.parse(out);
     const steps = workflow.jobs["apply-non-production"].steps.filter((s: { with?: { command?: string } }) => s.with?.command);
     expect(steps.every((s: { with: { dir?: string } }) => s.with.dir === "config/flags")).toBe(true);
@@ -37,8 +37,8 @@ describe("flagops init", () => {
 
   it("takes $ in names literally", () => {
     const apply = readFileSync(path.join(templates, "flagops-apply.yml"), "utf8");
-    const out = customize(apply, { dir: "a$1b", production: "Prod$1x", force: false });
-    expect(out).toContain('environments: "Prod$1x"');
+    const out = customize(apply, { dir: "a$1b", nonProduction: ["Dev$1x"], force: false });
+    expect(out).toContain('environments: "Dev$1x"');
     expect(out).toContain('- "a$1b/**"');
     expect(() => YAML.parse(out)).not.toThrow();
   });
