@@ -77,7 +77,9 @@ program
     for (const name of kept) console.log(`  kept  .github/workflows/${name} (already there; --force overwrites it)`);
     const remote = spawnSync("git", ["config", "--get", "remote.origin.url"], { encoding: "utf8" }).stdout ?? "";
     const repo = githubRepo(remote);
-    for (const file of await writeRepoFiles(".", repo?.split("/")[0])) console.log(`  wrote ${file}`);
+    const files = await writeRepoFiles(".", repo?.split("/")[0]);
+    for (const file of files.written) console.log(`  wrote ${file}`);
+    for (const note of files.notes) console.log(`\nNote: ${note}`);
     console.log("\n" + checklist(options, repo));
   });
 

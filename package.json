@@ -13,6 +13,9 @@
     "test": "vitest run",
     "seed": "tsx scripts/seed.ts"
   },
+  "engines": {
+    "node": ">=20"
+  },
   "license": "MIT",
   "author": "Akash V",
   "dependencies": {

@@ -1,9 +1,10 @@
 import { config as loadEnv } from "dotenv";
 
-// Locally, look for .env in the current folder first, then one level up. Not in GitHub Actions:
-// there the settings come from the workflow, and a .env merged into the flags repo must not
-// be able to change them (for example which project apply targets).
-if (!process.env.GITHUB_ACTIONS) loadEnv({ path: [".env", "../.env"], quiet: true });
+// Locally, read .env from the current folder only: a .env in a parent folder may hold keys
+// for something else. Not in GitHub Actions: there the settings come from the workflow, and
+// a .env merged into the flags repo must not be able to change them (for example which
+// project apply targets).
+if (!process.env.GITHUB_ACTIONS) loadEnv({ path: ".env", quiet: true });
 
 export interface Config {
   apiUrl: string;
