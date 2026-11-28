@@ -31997,7 +31997,7 @@ function checklist(opts, repo) {
     `   On "production" also add Required reviewers, turn on Prevent self-review, and turn off Allow administrators to bypass.`,
     `4. A ruleset on ${opts.branch} (${repo ? `${settings}/rules` : "Settings -> Rules"}): require a pull request, the "validate" check, and code owner review for /.github/ (init wrote .github/CODEOWNERS if it could tell your GitHub owner; commit it).`,
     "   Working alone: 0 approvals and no code owner review, or you can't merge.",
-    `5. Export your flags and commit them: flagops pull --dir ${opts.dir}`,
+    `5. Add the flag files through a pull request (flagops pull --dir ${opts.dir} first if you have not), and check the plan comment.`,
     "",
     `The apply workflow applies ${opts.nonProduction.join(", ")} without approval and every other environment after a reviewer approves. To change that list, edit both jobs and the non-production line in the plan and validate workflows (or run init again with --non-production --force). validate and plan fail if a listed name has no flag file.`,
     "GitHub plans: in private repositories, environments need GitHub Pro, Team or Enterprise, and required reviewers need Enterprise. On GitHub Free, use a public repository."
@@ -32377,7 +32377,7 @@ Stopped after ${result.done} of ${steps.length} steps. Fix the cause and run it 
   }
   console.log(
     `
-Done. Still to do by hand: check .github/CODEOWNERS (flagops init writes it; GitHub needs @user or @org/team)` + (solo ? "" : `. List your reviewers there too (for example /.github/ @${me || "you"} @${reviewers.find((r) => r.toLowerCase() !== me.toLowerCase()) ?? "teammate"}), or nobody can approve your workflow changes`) + (blockAdminBypass ? "" : ', turn off "Allow administrators to bypass" on the production environment once a teammate can approve') + ", then run flagops pull and commit the flag files."
+Done. Still to do by hand: check .github/CODEOWNERS (flagops init writes it; GitHub needs @user or @org/team)` + (solo ? "" : `. List your reviewers there too (for example /.github/ @${me || "you"} @${reviewers.find((r) => r.toLowerCase() !== me.toLowerCase()) ?? "teammate"}), or nobody can approve your workflow changes`) + (blockAdminBypass ? "" : ', turn off "Allow administrators to bypass" on the production environment once a teammate can approve') + ", then open a pull request that adds your flags folder."
   );
 });
 program2.command("check").description("Check the connection to Flagsmith").action(async () => {
