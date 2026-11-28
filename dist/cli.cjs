@@ -11088,6 +11088,23 @@ var FlagsmithClient = class {
     });
     return created.key;
   }
+  // The server-side keys of one environment. Read defensively: Flagsmith may answer with a plain
+  // list or with pages, and an item may leave out the key value.
+  async listServerKeys(envApiKey) {
+    const items = [];
+    let url2 = `${this.apiUrl}/environments/${envApiKey}/api-keys/`;
+    const seen = /* @__PURE__ */ new Set();
+    while (url2) {
+      if (seen.has(url2)) throw new Error(`Flagsmith paging loops back to ${url2}`);
+      seen.add(url2);
+      const page = await this.request(url2);
+      if (Array.isArray(page)) return items.concat(page);
+      const p = page ?? {};
+      if (Array.isArray(p.results)) items.push(...p.results);
+      url2 = p.next ? sameOrigin(p.next, this.apiUrl) : null;
+    }
+    return items;
+  }
   // --- Segment overrides. Checked against Flagsmith 2.295.
   listSegments(projectId) {
     return this.getAll(`/projects/${projectId}/segments/`);
@@ -31878,7 +31895,13 @@ function run(gh, args, input2) {
   const r = gh(args, input2);
   if (r.status !== 0) throw new SetupError(`gh ${args.slice(0, 3).join(" ")}: ${explain("", r.stderr + r.stdout)}`);
 }
-function environment(gh, repo, name, reviewerIds, blockAdminBypass = false) {
+function defaultBranch(gh, repo) {
+  const info = api(gh, "GET", `repos/${repo}`);
+  const branch = info?.default_branch;
+  if (typeof branch !== "string" || branch === "") throw new SetupError(`GET repos/${repo}: GitHub didn't say which branch is the default`);
+  return branch;
+}
+function environment(gh, repo, name, branch, reviewerIds, blockAdminBypass = false) {
   const body = {
     deployment_branch_policy: { protected_branches: false, custom_branch_policies: true }
   };
@@ -31889,11 +31912,11 @@ function environment(gh, repo, name, reviewerIds, blockAdminBypass = false) {
   }
   api(gh, "PUT", `repos/${repo}/environments/${name}`, body);
   const policies = api(gh, "GET", `repos/${repo}/environments/${name}/deployment-branch-policies`);
-  if (!policies.branch_policies.some((p) => p.name === "main")) {
-    api(gh, "POST", `repos/${repo}/environments/${name}/deployment-branch-policies`, { name: "main", type: "branch" });
+  if (!policies.branch_policies.some((p) => p.name === branch)) {
+    api(gh, "POST", `repos/${repo}/environments/${name}/deployment-branch-policies`, { name: branch, type: "branch" });
   }
 }
-function rulesetBody(approvals) {
+function rulesetBody(approvals, codeOwnerReview = true) {
   return {
     name: RULESET_NAME,
     target: "branch",
@@ -31907,7 +31930,7 @@ function rulesetBody(approvals) {
         parameters: {
           required_approving_review_count: approvals,
           dismiss_stale_reviews_on_push: true,
-          require_code_owner_review: true,
+          require_code_owner_review: codeOwnerReview,
           require_last_push_approval: false,
           required_review_thread_resolution: false
         }
@@ -31919,8 +31942,17 @@ function rulesetBody(approvals) {
     ]
   };
 }
+function rulesetTitle(o, branch) {
+  const rest = `the "validate" check, no force-push or deletion`;
+  const head = `Ruleset "${RULESET_NAME}" on the default branch (${branch}): `;
+  if (!o.solo) return head + `pull requests with ${o.approvals} approval${o.approvals === 1 ? "" : "s"} and code owner review, ${rest}`;
+  if (o.approvals === 0) return head + `you're the only maintainer, so pull requests need no approval; add --reviewer <teammate> for real review. Also ${rest}`;
+  return head + `pull requests with ${o.approvals} approval${o.approvals === 1 ? "" : "s"}, no code owner review, ${rest}. Warning: you're the only maintainer and can't approve your own pull requests, so you may be unable to merge; use --approvals 0 or add --reviewer <teammate>`;
+}
 function planSetup(gh, o) {
   const reviewerIds = () => o.reviewers.map((login) => api(gh, "GET", `users/${login}`).id);
+  const branch = defaultBranch(gh, o.repo);
+  const ruleset = rulesetBody(o.approvals, !o.solo);
   return [
     {
       title: `Variable FLAGSMITH_API_URL = ${o.apiUrl}`,
@@ -31931,25 +31963,25 @@ function planSetup(gh, o) {
       run: () => run(gh, ["secret", "set", "FLAGSMITH_ENVIRONMENT_KEYS", "--repo", o.repo], o.environmentKeys.join(" "))
     },
     {
-      title: `Environment "non-production": deployments from main only, secret FLAGSMITH_ADMIN_KEY`,
+      title: `Environment "non-production": deployments from ${branch} only, secret FLAGSMITH_ADMIN_KEY`,
       run: () => {
-        environment(gh, o.repo, "non-production", []);
+        environment(gh, o.repo, "non-production", branch, []);
         run(gh, ["secret", "set", "FLAGSMITH_ADMIN_KEY", "--env", "non-production", "--repo", o.repo], o.adminKey);
       }
     },
     {
-      title: `Environment "production": deployments from main only, secret FLAGSMITH_ADMIN_KEY` + (o.reviewers.length > 0 ? `, required reviewers ${o.reviewers.join(", ")}, self-review blocked` : ", no reviewers (add --reviewer)") + (o.blockAdminBypass ? ", no admin bypass" : ""),
+      title: `Environment "production": deployments from ${branch} only, secret FLAGSMITH_ADMIN_KEY` + (o.reviewers.length > 0 ? `, required reviewers ${o.reviewers.join(", ")}, self-review blocked` : ", no reviewers (add --reviewer)") + (o.blockAdminBypass ? ", no admin bypass" : ""),
       run: () => {
-        environment(gh, o.repo, "production", reviewerIds(), o.blockAdminBypass);
+        environment(gh, o.repo, "production", branch, reviewerIds(), o.blockAdminBypass);
         run(gh, ["secret", "set", "FLAGSMITH_ADMIN_KEY", "--env", "production", "--repo", o.repo], o.adminKey);
       }
     },
     {
-      title: `Ruleset "${RULESET_NAME}": pull requests with ${o.approvals} approval${o.approvals === 1 ? "" : "s"} and code owner review, the "validate" check, no force-push or deletion`,
+      title: rulesetTitle(o, branch),
       run: () => {
         const existing = api(gh, "GET", `repos/${o.repo}/rulesets`).find((r) => r.name === RULESET_NAME);
-        if (existing) api(gh, "PUT", `repos/${o.repo}/rulesets/${existing.id}`, rulesetBody(o.approvals));
-        else api(gh, "POST", `repos/${o.repo}/rulesets`, rulesetBody(o.approvals));
+        if (existing) api(gh, "PUT", `repos/${o.repo}/rulesets/${existing.id}`, ruleset);
+        else api(gh, "POST", `repos/${o.repo}/rulesets`, ruleset);
       }
     }
   ];
@@ -31968,6 +32000,35 @@ function runSetup(steps, log) {
     }
   }
   return { done };
+}
+function usable(k, name, now) {
+  if (k.name !== name || k.active === false) return false;
+  return !k.expires_at || !(Date.parse(k.expires_at) <= now);
+}
+async function ensureServerKeys(client2, environments, name, now = Date.now()) {
+  const keys = [];
+  const notes = [];
+  let reused = 0;
+  let created = 0;
+  for (const env of environments) {
+    let existing = [];
+    try {
+      existing = await client2.listServerKeys(env.api_key);
+    } catch (err) {
+      notes.push(`Couldn't list the keys of "${env.name}" (${err.message}), so created a new one.`);
+    }
+    const matches = (Array.isArray(existing) ? existing : []).filter((k) => k && usable(k, name, now));
+    const found = matches.find((k) => typeof k.key === "string" && k.key !== "");
+    if (found) {
+      keys.push(found.key);
+      reused++;
+      continue;
+    }
+    if (matches.length > 0) notes.push(`Flagsmith lists a "${name}" key for "${env.name}" but not its value, so created a new one.`);
+    keys.push(await client2.createServerKey(env.api_key, name));
+    created++;
+  }
+  return { keys, reused, created, notes };
 }
 
 // src/cli.ts
@@ -32008,9 +32069,11 @@ program2.command("init").description("Add the FlagOps GitHub workflows to this r
   for (const file2 of await writeRepoFiles(".", repo?.split("/")[0])) console.log(`  wrote ${file2}`);
   console.log("\n" + checklist(options, repo));
 });
-program2.command("setup-github").description("Set up the GitHub side for this repo with the gh CLI: variable, secrets, environments, ruleset").option("--repo <owner/name>", "GitHub repository (default: this folder's origin remote)").option("-p, --project <id-or-name>", "Flagsmith project").option("--reviewer <login>", "GitHub user who may approve production (repeat for more)", collect).option("--approvals <n>", "approvals a pull request to main needs", "1").option("--create-keys", "create the read-only server-side keys in Flagsmith (otherwise FLAGSMITH_ENVIRONMENT_KEYS is used)").option("-y, --yes", "don't ask for confirmation").action(async (opts) => {
-  const approvals = Number(opts.approvals);
-  if (!Number.isInteger(approvals) || approvals < 0 || approvals > 6) throw new Error("--approvals must be a whole number from 0 to 6");
+program2.command("setup-github").description("Set up the GitHub side for this repo with the gh CLI: variable, secrets, environments, ruleset").option("--repo <owner/name>", "GitHub repository (default: this folder's origin remote)").option("-p, --project <id-or-name>", "Flagsmith project").option("--reviewer <login>", "GitHub user who may approve production (repeat for more)", collect).option("--approvals <n>", "approvals a pull request to the default branch needs (default: 1 with a teammate reviewer, 0 when you're the only maintainer)").option("--create-keys", "create the read-only server-side keys in Flagsmith (otherwise FLAGSMITH_ENVIRONMENT_KEYS is used)").option("-y, --yes", "don't ask for confirmation").action(async (opts) => {
+  const givenApprovals = opts.approvals === void 0 ? void 0 : Number(opts.approvals);
+  if (givenApprovals !== void 0 && (!Number.isInteger(givenApprovals) || givenApprovals < 0 || givenApprovals > 6)) {
+    throw new Error("--approvals must be a whole number from 0 to 6");
+  }
   if (realGh(["auth", "status"]).status !== 0) throw new Error("The GitHub CLI isn't installed or logged in. Install it from https://cli.github.com, then run: gh auth login");
   const remote = (0, import_node_child_process3.spawnSync)("git", ["config", "--get", "remote.origin.url"], { encoding: "utf8" }).stdout ?? "";
   const repo = opts.repo ?? githubRepo(remote);
@@ -32020,9 +32083,10 @@ program2.command("setup-github").description("Set up the GitHub side for this re
   const fs2 = client();
   if (opts.createKeys) {
     const project = await resolveProject(fs2, opts.project);
-    environmentKeys = [];
-    for (const env of await fs2.listEnvironments(project.id)) environmentKeys.push(await fs2.createServerKey(env.api_key, "flagops-ci"));
-    console.log(`Created ${environmentKeys.length} read-only server-side keys in Flagsmith (named "flagops-ci").`);
+    const keys = await ensureServerKeys(fs2, await fs2.listEnvironments(project.id), "flagops-ci");
+    environmentKeys = keys.keys;
+    for (const note of keys.notes) console.log(`Note: ${note}`);
+    console.log(`Read-only server-side keys in Flagsmith (named "flagops-ci"): ${keys.reused} reused, ${keys.created} created.`);
   } else if (environmentKeys.length === 0) {
     throw new Error("No read-only keys: set FLAGSMITH_ENVIRONMENT_KEYS, or add --create-keys to create them in Flagsmith.");
   }
@@ -32036,7 +32100,9 @@ program2.command("setup-github").description("Set up the GitHub side for this re
     console.log("Note: you're the only reviewer, and self-review is blocked, so you can't approve your own production changes. Add a teammate with --reviewer.");
   }
   const blockAdminBypass = reviewers.some((r) => r.toLowerCase() !== me.toLowerCase());
-  const steps = planSetup(realGh, { repo, apiUrl, adminKey, environmentKeys, reviewers, approvals, blockAdminBypass });
+  const solo = !blockAdminBypass;
+  const approvals = givenApprovals ?? (solo ? 0 : 1);
+  const steps = planSetup(realGh, { repo, apiUrl, adminKey, environmentKeys, reviewers, approvals, blockAdminBypass, solo });
   console.log(`
 Plan for ${repo}:`);
   for (const step of steps) console.log(`  - ${step.title}`);

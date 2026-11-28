@@ -27,7 +27,7 @@ import { adminSource, buildPlans, keySource, readFlagFiles, type LiveSource } fr
 import { applyPlans } from "./apply.js";
 import { checklist, githubRepo, writeRepoFiles, writeWorkflows } from "./init.js";
 import { fileURLToPath } from "node:url";
-import { planSetup, realGh, runSetup } from "./setup.js";
+import { ensureServerKeys, planSetup, realGh, runSetup } from "./setup.js";
 import { spawnSync } from "node:child_process";
 
 for (const method of ["log", "error"] as const) {
@@ -87,12 +87,14 @@ program
   .option("--repo <owner/name>", "GitHub repository (default: this folder's origin remote)")
   .option("-p, --project <id-or-name>", "Flagsmith project")
   .option("--reviewer <login>", "GitHub user who may approve production (repeat for more)", collect)
-  .option("--approvals <n>", "approvals a pull request to main needs", "1")
+  .option("--approvals <n>", "approvals a pull request to the default branch needs (default: 1 with a teammate reviewer, 0 when you're the only maintainer)")
   .option("--create-keys", "create the read-only server-side keys in Flagsmith (otherwise FLAGSMITH_ENVIRONMENT_KEYS is used)")
   .option("-y, --yes", "don't ask for confirmation")
-  .action(async (opts: { repo?: string; project?: string; reviewer?: string[]; approvals: string; createKeys?: boolean; yes?: boolean }) => {
-    const approvals = Number(opts.approvals);
-    if (!Number.isInteger(approvals) || approvals < 0 || approvals > 6) throw new Error("--approvals must be a whole number from 0 to 6");
+  .action(async (opts: { repo?: string; project?: string; reviewer?: string[]; approvals?: string; createKeys?: boolean; yes?: boolean }) => {
+    const givenApprovals = opts.approvals === undefined ? undefined : Number(opts.approvals);
+    if (givenApprovals !== undefined && (!Number.isInteger(givenApprovals) || givenApprovals < 0 || givenApprovals > 6)) {
+      throw new Error("--approvals must be a whole number from 0 to 6");
+    }
     if (realGh(["auth", "status"]).status !== 0) throw new Error("The GitHub CLI isn't installed or logged in. Install it from https://cli.github.com, then run: gh auth login");
     const remote = spawnSync("git", ["config", "--get", "remote.origin.url"], { encoding: "utf8" }).stdout ?? "";
     const repo = opts.repo ?? githubRepo(remote);
@@ -103,9 +105,10 @@ program
     const fs = client();
     if (opts.createKeys) {
       const project = await resolveProject(fs, opts.project);
-      environmentKeys = [];
-      for (const env of await fs.listEnvironments(project.id)) environmentKeys.push(await fs.createServerKey(env.api_key, "flagops-ci"));
-      console.log(`Created ${environmentKeys.length} read-only server-side keys in Flagsmith (named "flagops-ci").`);
+      const keys = await ensureServerKeys(fs, await fs.listEnvironments(project.id), "flagops-ci");
+      environmentKeys = keys.keys;
+      for (const note of keys.notes) console.log(`Note: ${note}`);
+      console.log(`Read-only server-side keys in Flagsmith (named "flagops-ci"): ${keys.reused} reused, ${keys.created} created.`);
     } else if (environmentKeys.length === 0) {
       throw new Error("No read-only keys: set FLAGSMITH_ENVIRONMENT_KEYS, or add --create-keys to create them in Flagsmith.");
     }
@@ -121,7 +124,10 @@ program
     }
 
     const blockAdminBypass = reviewers.some((r) => r.toLowerCase() !== me.toLowerCase());
-    const steps = planSetup(realGh, { repo, apiUrl, adminKey, environmentKeys, reviewers, approvals, blockAdminBypass });
+    // Same test as blockAdminBypass: without a teammate, nobody can approve your pull requests.
+    const solo = !blockAdminBypass;
+    const approvals = givenApprovals ?? (solo ? 0 : 1);
+    const steps = planSetup(realGh, { repo, apiUrl, adminKey, environmentKeys, reviewers, approvals, blockAdminBypass, solo });
     console.log(`\nPlan for ${repo}:`);
     for (const step of steps) console.log(`  - ${step.title}`);
     if (!opts.yes) {
