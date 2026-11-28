@@ -15,7 +15,9 @@ import {
   multivariateNote,
   planFailedMarkdown,
   sortByEnvironment,
+  variantProblems,
   type LiveFlags,
+  type LiveVariant,
 } from "./diff.js";
 import type { FlagFile } from "./flagfile.js";
 
@@ -340,5 +342,63 @@ describe("countActions and formatPlan", () => {
         "1 change to apply.",
       ].join("\n"),
     );
+  });
+});
+
+describe("variant weights", () => {
+  const opts = (pairs: [string, number][]): LiveVariant[] => pairs.map(([key, percent], i) => ({ optionId: i + 1, key, percent, id: 100 + i }));
+  const mvLive = (variants: LiveVariant[] | undefined, extra: object = {}): LiveFlags =>
+    new Map([["btn", { enabled: true, value: "blue", stateId: 9, featureId: 5, multivariate: variants !== undefined, variants, ...extra }]]);
+  const want = (variants?: Record<string, number>, value = "blue") => wanted({ btn: { enabled: true, value, ...(variants ? { variants } : {}) } });
+
+  it("finds nothing when the weights match, and leaves weights alone without a variants key", () => {
+    const live = mvLive(opts([["green", 30], ["red", 20]]));
+    expect(diffEnvironment(want({ green: 30, red: 20 }), live).changes).toEqual([]);
+    expect(diffEnvironment(want(), mvLive(opts([["green", 99]]))).changes).toEqual([]);
+  });
+
+  it("plans a weight change, with an option left out of YAML wanted at 0%", () => {
+    const live = mvLive(opts([["green", 30], ["red", 20], ["teal", 5]]));
+    const plan = diffEnvironment(want({ green: 40, red: 20 }), live);
+    expect(plan.changes).toEqual([
+      { kind: "variants", flag: "btn", before: { green: 30, red: 20, teal: 5 }, after: { green: 40, red: 20, teal: 0 }, stateId: 9, live: live.get("btn")!.variants },
+    ]);
+    expect(countActions([plan])).toBe(1);
+    expect(changedFlags([plan])).toEqual(["btn"]);
+    expect(formatPlan([plan])).toContain("  ~ btn: variants green 30% -> 40%, teal 5% -> 0%");
+    expect(formatPlanMarkdown([plan])).toContain("| ~ | <code>btn</code> variants | <code>green</code> 30%, <code>teal</code> 5% | **<code>green</code> 40%, <code>teal</code> 0%** |");
+    expect(formatDrift([plan])).toContain("btn: Git says variants green 40%, teal 0%, Flagsmith has variants green 30%, teal 5% (variant weights changed outside Git)");
+    expect(formatDriftMarkdown([plan])).toContain("variant weights changed outside Git");
+  });
+
+  it("plans a value change and a weight change as two changes, in that order", () => {
+    const plan = diffEnvironment(want({ green: 10 }, "black"), mvLive(opts([["green", 30]])));
+    expect(plan.changes.map((c) => c.kind)).toEqual(["update", "variants"]);
+  });
+
+  it("shows decimals without float noise, and escapes option names in Markdown", () => {
+    const plan = diffEnvironment(want({ "<b>@x</b>": 33.3 }), mvLive(opts([["<b>@x</b>", 0.1 + 0.2]])));
+    expect(formatPlan([plan])).toContain("variants <b>@x</b> 0.3% -> 33.3%");
+    const md = formatPlanMarkdown([plan]);
+    expect(md).not.toContain("<b>");
+    expect(md).toContain("&#64;<wbr>x");
+  });
+
+  it("reports option names Flagsmith doesn't have, and plans nothing for them", () => {
+    const file = want({ green: 30, purple: 10 });
+    const live = mvLive(opts([["green", 30], ["red", 20]]));
+    expect(variantProblems(file, live)).toEqual([
+      '"btn" in Production: no option "purple" in Flagsmith (it has: "green", "red"). FlagOps doesn\'t create options; add them in Flagsmith or fix the names in YAML.',
+    ]);
+    expect(diffEnvironment(file, live).changes).toEqual([]);
+  });
+
+  it("reports variants for a flag that isn't multivariate, isn't in Flagsmith, or whose options can't be named", () => {
+    expect(variantProblems(want({ green: 1 }), mvLive(undefined))[0]).toContain("it has no options (not multivariate)");
+    expect(variantProblems(want({ green: 1 }), new Map())[0]).toContain("isn't in Flagsmith and FlagOps can't create its options");
+    expect(variantProblems(want({}), new Map())).toEqual([]);
+    expect(variantProblems(want({}), mvLive(undefined))).toEqual([]);
+    expect(variantProblems(want({ green: 1 }), mvLive(undefined, { variantProblem: 'two options read as "5"' }))[0]).toContain('can\'t manage its variant weights: two options read as "5"');
+    expect(variantProblems(want(), mvLive(undefined, { variantProblem: "x" }))).toEqual([]);
   });
 });

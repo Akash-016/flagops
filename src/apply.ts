@@ -62,6 +62,13 @@ export async function applyPlans(
             enabled: change.after.enabled,
             feature_state_value: change.after.value,
           });
+        } else if (change.kind === "variants") {
+          // Every option at once: Flagsmith deletes the weight of an option left out, and checks
+          // the total of what is sent. An option with no weight record here gets a new one.
+          await fs.updateVariants(
+            { stateId: change.stateId, featureId: featureIdOf(plan, change.flag), environmentId: plan.env.id },
+            change.live.map((v) => ({ ...(v.id === undefined ? {} : { id: v.id }), multivariate_feature_option: v.optionId, percentage_allocation: change.after[v.key] })),
+          );
         } else if (change.kind === "override") {
           const featureId = featureIdOf(plan, change.flag);
           if (!change.live) {
@@ -108,5 +115,6 @@ function describeAction(c: Change): string {
     const mark = c.before === null ? "+" : c.after === null ? "-" : "~";
     return `${mark} ${safe(c.flag)} [segment ${safe(c.segment)}]`;
   }
+  if (c.kind === "variants") return `~ ${safe(c.flag)} variants`;
   return `${c.kind === "create" ? "+" : "~"} ${safe(c.flag)}`;
 }

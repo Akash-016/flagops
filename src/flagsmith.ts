@@ -31,6 +31,21 @@ export interface Feature {
   type?: string; // "STANDARD" or "MULTIVARIATE"
   tags?: number[];
   created_date?: string;
+  multivariate_options?: MultivariateOption[]; // in the project's feature list
+}
+
+// One option of a multivariate flag. Options belong to the whole project.
+export interface MultivariateOption extends TypedValue {
+  id: number;
+  default_percentage_allocation?: number;
+}
+
+// An option's weight in one environment. Flagsmith keeps one record per option and state,
+// but a write that leaves an option out deletes its record (the option then gets 0%).
+export interface MultivariateWeight {
+  id?: number;
+  multivariate_feature_option: number;
+  percentage_allocation: number;
 }
 
 export interface FeatureState {
@@ -41,6 +56,7 @@ export interface FeatureState {
   identity: number | null;
   feature_segment: number | null;
   updated_at?: string;
+  multivariate_feature_state_values?: MultivariateWeight[];
 }
 
 export interface Tag {
@@ -56,6 +72,7 @@ interface DocumentFeatureState {
   enabled: boolean;
   feature_state_value: FlagValue;
   feature_segment: { priority: number | null } | null;
+  multivariate_feature_state_values?: { id?: number; multivariate_feature_option: { id: number; value: FlagValue }; percentage_allocation: number }[];
 }
 
 export interface EnvironmentDocument {
@@ -336,6 +353,16 @@ export class FlagsmithClient {
     return this.request(`${this.apiUrl}/features/feature-segments/update-priorities/`, {
       method: "POST",
       body: JSON.stringify(order),
+    });
+  }
+
+  // Weights only: on/off and value stay as they are. The environment's own featurestates
+  // endpoint answers 200 to this but ignores the weights (checked against Flagsmith 2.295).
+  // Flagsmith deletes the weight of any option left out, so send every option.
+  updateVariants(s: { stateId: number; featureId: number; environmentId: number }, weights: MultivariateWeight[]) {
+    return this.request(`${this.apiUrl}/features/featurestates/${s.stateId}/`, {
+      method: "PATCH",
+      body: JSON.stringify({ feature: s.featureId, environment: s.environmentId, multivariate_feature_state_values: weights }),
     });
   }
 

@@ -113,18 +113,18 @@ FlagOps talks to the **Flagsmith Admin API** of a self-hosted instance, authenti
 
 | Endpoint | Used by | For |
 |---|---|---|
-| `GET /environment-document/` | plan, drift (read-only keys) | One environment's name and every flag's on/off and value |
+| `GET /environment-document/` | plan, drift (read-only keys) | One environment's name and every flag's on/off, value and variant weights |
 | `GET /projects/` | all | Find the project |
 | `GET /environments/?project=<id>` | all | List environments and their keys |
-| `GET /projects/<id>/features/` | all | Flag names, tags, archived state |
-| `GET /environments/<key>/featurestates/` | pull, plan, drift, stale | Each flag's on/off, value and last change, per environment |
+| `GET /projects/<id>/features/` | all | Flag names, tags, archived state, multivariate options |
+| `GET /environments/<key>/featurestates/` | pull, plan, drift, stale | Each flag's on/off, value, variant weights and last change, per environment |
 | `PATCH /environments/<key>/featurestates/<id>/` | apply | Change a flag's on/off and value |
 | `POST /projects/<id>/features/` | apply | Create a flag that's new in YAML |
 | `GET /projects/<id>/segments/` | pull, plan, drift, apply | Find segments by name |
 | `GET /features/featurestates/?environment=<id>` | pull, plan, drift, apply | Segment override settings |
 | `GET /features/feature-segments/?environment=<id>&feature=<id>` | pull, plan, drift, apply | Which segment each override is for, and its priority |
 | `POST /environments/<key>/features/<id>/create-segment-override/` | apply | Add a segment override |
-| `PATCH /features/featurestates/<id>/` | apply | Change a segment override |
+| `PATCH /features/featurestates/<id>/` | apply | Change a segment override, or a flag's variant weights |
 | `DELETE /features/feature-segments/<id>/` | apply | Remove a segment override |
 | `POST /features/feature-segments/update-priorities/` | apply | Put overrides in the order YAML lists them |
 | `GET /projects/<id>/tags/` | stale | Skip flags tagged `permanent` |
@@ -208,6 +208,19 @@ With a `segments` list, Git is the record: `apply` adds, changes, removes and re
 
 If Flagsmith holds a flag whose name or value FlagOps can't write back unchanged (a name with a tab, say), `pull` leaves that flag out of every file, says why, and writes the rest. `plan` and `drift` leave such flags out too, since no flag file can hold them; rename them in Flagsmith to manage them. If only a flag's overrides can't be written (one uses a segment name that several segments share), `pull` writes the flag without `segments`, so its overrides stay unmanaged, and says so.
 
+**Variant weights** of a multivariate flag are listed under `variants`: each option's value and the percentage of users who get it. The rest get the control value (`value`). `flagops pull` writes every option, 0% included:
+
+```yaml
+  checkout_button:
+    enabled: true
+    value: blue        # control value
+    variants:
+      green: 30
+      red: 20
+```
+
+Percentages run from 0 to 100, decimals allowed, and add up to 100 at most. An option is named by its value as text, so an option with the number 5 is `"5"`. With a `variants` list, Git is the record for that flag's weights in that environment: `apply` sets every option's weight in one call, an option left out of the list gets 0%, and `drift` reports a weight changed in the dashboard. The options themselves belong to the whole project and stay in Flagsmith: FlagOps never creates or deletes one. If `variants` names an option the flag doesn't have, `plan`, `drift` and `apply` stop and say which. A flag with no `variants` key keeps its weights as set in Flagsmith, as before. If two options of a flag read as the same text (`5` and `"5"`) or one has no value, `pull` writes the flag without `variants` and says why. Segment overrides of a multivariate flag can carry weights of their own; FlagOps leaves those alone.
+
 **Every file must list the same flags.** A Flagsmith flag always exists in every environment, so a new flag goes into each file (with `enabled: false` where it should stay off). If it's missing from one, every command stops and says which file to fix.
 
 ## GitHub Action
@@ -254,13 +267,15 @@ FlagOps makes Git the record of every flag change, and makes production changes 
 **Other points:**
 
 - **Fork pull requests get no secrets.** The examples run only `validate` for forks and skip `plan`.
-- **Drift is a backstop for what FlagOps manages.** A change to a flag's default on/off or value outside a reviewed merge, from the dashboard or from a misused key, shows up in the next drift check as an issue, archived flags included. Drift sees segment overrides on flags with a `segments` list; it does not see identity overrides, segment rules, or environments with no flag file. With read-only keys it also can't see whether a flag is archived; run drift with the admin key from a scheduled job on `main` to catch that.
+- **Drift is a backstop for what FlagOps manages.** A change to a flag's default on/off or value outside a reviewed merge, from the dashboard or from a misused key, shows up in the next drift check as an issue, archived flags included. Drift sees segment overrides on flags with a `segments` list and variant weights on flags with a `variants` list; it does not see identity overrides, segment rules, or environments with no flag file. With read-only keys it also can't see whether a flag is archived; run drift with the admin key from a scheduled job on `main` to catch that.
 - **Self-hosted runners belong on private repos.** On a public repo, a fork pull request can add a workflow that runs on the runner's machine. If you must (the [demo](https://github.com/Akash-016/flagops-demo) does, to reach a laptop), require approval for workflows from all outside contributors, and keep no other secrets on that machine: any job that reaches the runner can read them. If the runner's machine also hosts Flagsmith, as in the demo, a job on it can likely reach Flagsmith's database directly and skip every control above, so do this only for a demo.
 - **`stale` needs the admin key**, because only the Admin API reports when each flag last changed. Run it locally, not from pull requests.
 
 ## Limits
 
-- Segment rules, identity overrides and multivariate weights are not managed. For a multivariate flag FlagOps sets the control value, and the plan comment says that the variant weights still apply.
+- Segment rules and identity overrides are not managed.
+- Multivariate options are made, changed and deleted in Flagsmith; YAML only sets their weights per environment. A flag without `variants` keeps the weights set in Flagsmith, and the plan comment says so when its control value changes. Weights inside segment overrides are left alone.
+- With read-only keys, an option with no weight record in an environment (Flagsmith deletes the record when an API call leaves the option out) can't be told apart from no option at all. `plan` and `drift` count it as 0%; `apply`, with the admin key, stops if the option doesn't exist.
 - Environments that use feature versioning (v2) can be planned and checked for drift, but if a run would change one, `apply` stops before changing anything in any environment.
 - An override and its order are separate calls, so if `apply` stops halfway, a new override can briefly sit at the end of the list. Run `apply` again.
 - `apply` never deletes flags. Flags removed from YAML are reported as "left alone".
@@ -288,7 +303,7 @@ Flagsmith has an official Terraform provider, and it's a good choice if you alre
 [Code References](https://docs.flagsmith.com/managing-flags/code-references) shows, in the Flagsmith dashboard, where each flag is used. FlagOps uses the same idea for a different moment: in the pull request that changes a flag, before anything changes, next to the plan and the reviewer who approves it.
 
 **What about segments and per-user overrides?**
-Segment overrides are managed (see [YAML format](#yaml-format)). Segment rules and per-user overrides are left to Flagsmith. See [Limits](#limits).
+Segment overrides are managed (see [YAML format](#yaml-format)), and so are multivariate weights. Segment rules, per-user overrides and multivariate options are left to Flagsmith. See [Limits](#limits).
 
 **Can someone bypass the review?**
 Not to change flags in Flagsmith from a pull request: pull request workflows only get read-only keys, and the admin key is only available to `apply` jobs on `main`. Read-only keys can still do what a server-side SDK does, such as setting identity traits, which can move a user into a segment (see the [security model](#security-model)). Someone who can merge workflow changes without review can, so require reviews for `.github/`. Someone with dashboard access can still change flags, and the drift check reports changes to the flags FlagOps manages. See the [security model](#security-model).

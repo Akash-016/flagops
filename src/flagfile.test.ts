@@ -138,6 +138,46 @@ describe("parseFlagFile", () => {
     expect(file.flags.a.segments).toBeUndefined();
   });
 
+  describe("variants", () => {
+    const base = "environment: Dev\nflags:\n  a:\n    enabled: true\n    value: blue\n    variants:\n";
+    const parse = (body: string) => () => parseFlagFile(base + body, "dev.yaml");
+
+    it("reads weights by option value, decimals included", () => {
+      expect(parse("      green: 30\n      red: 20\n")().flags.a.variants).toEqual({ green: 30, red: 20 });
+      expect(parse('      "5": 33.3\n      "true": 33.3\n      x: 33.4\n')().flags.a.variants).toEqual({ "5": 33.3, true: 33.3, x: 33.4 });
+      expect(parseFlagFile(base.replace("variants:\n", "variants: {}\n"), "dev.yaml").flags.a.variants).toEqual({});
+      expect(parseFlagFile(base.replace("    variants:\n", ""), "dev.yaml").flags.a.variants).toBeUndefined();
+    });
+
+    it("rejects weights out of range, a total over 100, and non-numbers", () => {
+      expect(parse("      green: 101\n")).toThrow(/flags\.a\.variants\.green: percentages can't be above 100/);
+      expect(parse("      green: -1\n")).toThrow(/below 0/);
+      expect(parse("      green: 60\n      red: 41\n")).toThrow(/flags\.a\.variants: percentages add up to 101; at most 100/);
+      expect(parse("      green: 60\n      red: 40\n")).not.toThrow();
+      expect(parse('      green: "30"\n')).toThrow(/expected a percentage/);
+      expect(parse("      green: .nan\n")).toThrow();
+    });
+
+    it("rejects an option listed twice, also when one copy is quoted", () => {
+      expect(parse("      green: 1\n      green: 2\n")).toThrow(/not valid YAML/);
+      expect(parse('      5: 1\n      "5": 2\n')).toThrow(/not valid YAML/);
+      expect(parse("      __proto__: 1\n")).toThrow(/__proto__/);
+    });
+  });
+
+  it("writes variants on pull, and leaves them out with a reason when options can't be named", () => {
+    const variants = new Map([
+      ["a", { variants: { green: 30, red: 0 } }],
+      ["b", { problem: 'two options read as "5"' }],
+    ]);
+    const file = buildFlagFile("Dev", [feature(1, "a"), feature(2, "b"), feature(3, "c")], [state(1, true, "blue"), state(2, true), state(3, true)], undefined, undefined, variants);
+    expect(file.flags.a).toEqual({ enabled: true, value: "blue", variants: { green: 30, red: 0 } });
+    expect(file.flags.b).toEqual({ enabled: true, value: null, dropVariants: 'two options read as "5"' });
+    expect(file.flags.c).toEqual({ enabled: true, value: null });
+    const { dropVariants: _, ...b } = file.flags.b;
+    expect(parseFlagFile(toYaml({ ...file, flags: { ...file.flags, b } }), "dev.yaml").flags.a).toEqual(file.flags.a);
+  });
+
   it("explains what is wrong with a bad file", () => {
     expect(() => parseFlagFile("environment: Dev\nflags:\n  a:\n    enabled: maybe\n", "dev.yaml")).toThrow(
       /flags\.a\.enabled/,
