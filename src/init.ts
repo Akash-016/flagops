@@ -184,7 +184,7 @@ export function checklist(opts: InitOptions, repo?: string): string {
   const settings = repo ? `https://github.com/${repo}/settings` : "your repository's Settings";
   return [
     "Left to do in GitHub. The quickest way: flagops setup-github --create-keys --reviewer <teammate>",
-    "Or by hand (45-90 minutes; the README's quick start has details):",
+    "Or by hand (45-90 minutes; docs/setup-github.md in the FlagOps repository has details):",
     "",
     `1. Variable FLAGSMITH_API_URL, your Flagsmith API address (${repo ? `${settings}/variables/actions` : "Settings -> Secrets and variables -> Actions -> Variables"}):`,
     "     gh variable set FLAGSMITH_API_URL --body https://flagsmith.example.com/api/v1",
