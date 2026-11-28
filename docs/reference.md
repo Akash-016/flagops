@@ -171,7 +171,7 @@ With read-only keys, segment overrides and their priorities come from the enviro
 - Segment rules and identity overrides are not managed.
 - Multivariate options are made, changed and deleted in Flagsmith; YAML only sets their weights per environment. A flag without `variants` keeps the weights set in Flagsmith, and the plan comment says so when its control value changes. Weights inside segment overrides are left alone.
 - With read-only keys, an option with no weight record in an environment (Flagsmith deletes the record when an API call leaves the option out) can't be told apart from no option at all. `plan` and `drift` count it as 0%; `apply`, with the admin key, stops if the option doesn't exist.
-- Environments that use feature versioning (v2) can be planned and checked for drift, but if a run would change one, `apply` stops before changing anything in any environment.
+- Environments that use feature versioning (v2) can be planned and checked for drift (segment overrides included, with the admin key or read-only keys; CI tests this), but if a run would change one, `apply` stops before changing anything in any environment.
 - An override and its order are separate calls, so if `apply` stops halfway, a new override can briefly sit at the end of the list. Run `apply` again.
 - Once CI applies your flags, don't run `flagops apply` from your own machine: nothing stops a local apply and a CI apply from running at the same time, and the later one wins.
 - `apply` never deletes flags. Flags removed from YAML are reported as "left alone".

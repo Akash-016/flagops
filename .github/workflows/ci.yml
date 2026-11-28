@@ -142,6 +142,7 @@ jobs:
             keys="$keys $(curl -sf -X POST -H "$auth" -H "Content-Type: application/json" \
               -d '{"name": "ci"}' "$FLAGSMITH_API_URL/environments/$k/api-keys/" | jq -r .key)"
           done
+          for key in $keys; do echo "::add-mask::$key"; done
           readonly_cli="env FLAGSMITH_ADMIN_KEY=wrong-on-purpose FLAGSMITH_ENVIRONMENT_KEYS=$(echo $keys | tr ' ' ',') $cli"
           expect_exit 0 $readonly_cli drift
           $readonly_cli plan --no-code
