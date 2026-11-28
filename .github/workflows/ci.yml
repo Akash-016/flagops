@@ -275,7 +275,7 @@ jobs:
               | jq '(.results? // .) | .[] | select(.identity==null and .feature_segment==null)')
             local options=$(curl -sf -H "$auth" "$FLAGSMITH_API_URL/projects/$FLAGSMITH_PROJECT/features/$mv_id/")
             jq -rn --argjson s "$mv_state" --argjson f "$options" \
-              '[$s.multivariate_feature_state_values[] | . as $v | ($f.multivariate_options[] | select(.id==$v.multivariate_feature_option) | .string_value) + "=" + ($v.percentage_allocation|tostring)] | sort | join(" ")'
+              '[$s.multivariate_feature_state_values[] | . as $v | ($f.multivariate_options[] | select(.id==$v.multivariate_feature_option) | .string_value) + "=" + ($v.percentage_allocation|tonumber|if . == floor then floor else . end|tostring)] | sort | join(" ")'
           }
           mv_set() { # mv_set <js>: edit ci_checkout_button in production.yaml, with f the flag
             node -e 'const fs=require("fs"),Y=require(process.env.GITHUB_WORKSPACE+"/node_modules/yaml");const p="flags/production.yaml",y=Y.parse(fs.readFileSync(p,"utf8"));const f=y.flags.ci_checkout_button;eval(process.argv[1]);fs.writeFileSync(p,Y.stringify(y))' "$1"

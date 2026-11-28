@@ -18,7 +18,7 @@
 | `flagops plan` | Show what `apply` would change and where the changed flags are used in code. `--non-production <names>` checks the list and marks every other changed environment as waiting for approval |
 | `flagops apply` | Make Flagsmith match the YAML. Asks first; `--yes` skips the question (CI) |
 | `flagops drift` | Report differences between Flagsmith and YAML, including Flagsmith environments with no flag file. Exit code 2 means drift |
-| `flagops stale` | List flags with the same setting everywhere, unchanged for `--days` (default 30) |
+| `flagops stale` | List flags with the same setting everywhere, unchanged for `--days` (default 30). Archived, multivariate and `permanent`-tagged flags are skipped; flags with overrides are listed as "keep" |
 
 `plan` and `drift` use read-only keys when `FLAGSMITH_ENVIRONMENT_KEYS` is set (server-side keys separated by spaces), and the admin key otherwise.
 
@@ -30,14 +30,18 @@
 
 Common options:
 
-| Option | Meaning |
-|---|---|
-| `-p, --project <id or name>` | Pick the project if there are several |
-| `-d, --dir <dir>` | Folder with the flag files (default `flags`) |
-| `-e, --env <name>` | Only this environment; repeat for more |
-| `--skip-env <name>` | Leave this environment out; repeat for more |
-| `-f, --format markdown` | Markdown output (used for PR comments and issues) |
-| `--code <dir>` / `--no-code` | Where to search for flag usage, or don't search |
+| Option | Commands | Meaning |
+|---|---|---|
+| `-p, --project <id or name>` | all but validate and init | Pick the project if there are several |
+| `-d, --dir <dir>` | all | Folder with the flag files (default `flags`) |
+| `-e, --env <name>` | plan, drift, apply | Only this environment; repeat for more |
+| `--skip-env <name>` | plan, drift, apply | Leave this environment out; repeat for more |
+| `-f, --format markdown` | plan, drift, stale | Markdown output (used for PR comments and issues) |
+| `-o, --out <file>` | plan, drift, stale | Also write the output to a file |
+| `--code <dir>` / `--no-code` | plan, stale | Where to search for flag usage, or don't search |
+| `--days <n>` | stale | Days without a change (default 30) |
+| `-y, --yes` | apply | Don't ask before applying |
+| `--no-production` | apply | Refuse, changing nothing, if any planned environment looks like production (Action input `allow-production: "false"`) |
 
 ## YAML format
 
@@ -52,11 +56,12 @@ flags:
     value: 25
 ```
 
-Every flag needs both `enabled` and `value`. `value` can be text, a whole number, `true`/`false`, or `null`. Flag names can be anything Flagsmith stores unchanged: up to 2000 characters, no control characters, no leading or trailing spaces. FlagOps escapes names and values wherever they appear in Markdown, so they can't add formatting, links or mentions. Anything else stops every command with the exact place, including values Flagsmith would store differently (decimals, numbers above 2147483647, text with leading or trailing spaces as Python's `strip()` sees them) and misspelt keys:
+Every flag needs both `enabled` and `value`. `value` can be text, a whole number, `true`/`false`, or `null`. Flag names can be anything Flagsmith stores unchanged: up to 2000 characters, not empty, no control, invisible (zero-width space, soft hyphen, BOM) or text-direction characters, no leading or trailing spaces, and not `__proto__`. Text values go up to 20000 characters. FlagOps escapes names and values wherever they appear in Markdown, so they can't add formatting, links or mentions. Anything else stops every command with the exact place, including values Flagsmith would store differently (decimals, numbers above 2147483647, text with leading or trailing spaces as Python's `strip()` sees them) and misspelt keys, for example:
 
 ```
 production.yaml is not a valid flag file:
   flags.max_cart_items: Unrecognized key: "vaule"
+  flags.max_cart_items.value: missing (write value: null if the flag has no value)
 ```
 
 **Every file must list the same flags.** A Flagsmith flag always exists in every environment, so a new flag goes into each file (with `enabled: false` where it should stay off). If it's missing from one, every command stops and says which file to fix.
@@ -108,7 +113,7 @@ Variant weights of a multivariate flag are listed under `variants`: each option'
       red: 20
 ```
 
-Percentages run from 0 to 100, decimals allowed, and add up to 100 at most. An option is named by its value as text, so an option with the number 5 is `"5"`. With a `variants` list, Git is the record for that flag's weights in that environment: `apply` sets every option's weight in one call, an option left out of the list gets 0%, and `drift` reports a weight changed in the dashboard. The options themselves belong to the whole project and stay in Flagsmith: FlagOps never creates or deletes one. If `variants` names an option the flag doesn't have, `plan`, `drift` and `apply` stop and say which. A flag with no `variants` key keeps its weights as set in Flagsmith, as before. If two options of a flag read as the same text (`5` and `"5"`) or one has no value, `pull` writes the flag without `variants` and says why. Segment overrides of a multivariate flag can carry weights of their own; FlagOps leaves those alone.
+Percentages run from 0 to 100, decimals allowed, and add up to 100 at most. An option is named by its value as text, so an option with the number 5 is `"5"`. With a `variants` list, Git is the record for that flag's weights in that environment: `apply` sets every option's weight in one call, an option left out of the list gets 0%, and `drift` reports a weight changed in the dashboard. The options themselves belong to the whole project and stay in Flagsmith: FlagOps never creates or deletes one. If `variants` names an option the flag doesn't have, `apply` stops and says which, and so do `plan` and `drift` with the admin key; with read-only keys they count a missing option as 0% (see Limits). A flag with no `variants` key keeps its weights as set in Flagsmith, as before. If two options of a flag read as the same text (`5` and `"5"`) or one has no value, `pull` writes the flag without `variants` and says why. Segment overrides of a multivariate flag can carry weights of their own; FlagOps leaves those alone.
 
 ## GitHub Action
 
@@ -148,10 +153,10 @@ FlagOps talks to the **Flagsmith Admin API** of a self-hosted instance, authenti
 | Endpoint | Used by | For |
 |---|---|---|
 | `GET /environment-document/` | plan, drift (read-only keys) | One environment's name and every flag's on/off, value and variant weights |
-| `GET /projects/` | all | Find the project |
-| `GET /environments/?project=<id>` | all | List environments and their keys |
-| `GET /projects/<id>/features/` | all | Flag names, tags, archived state, multivariate options |
-| `GET /environments/<key>/featurestates/` | pull, plan, drift, stale | Each flag's on/off, value, variant weights and last change, per environment |
+| `GET /projects/` | all with the admin key | Find the project |
+| `GET /environments/?project=<id>` | all with the admin key | List environments and their keys |
+| `GET /projects/<id>/features/` | all with the admin key | Flag names, tags, archived state, multivariate options |
+| `GET /environments/<key>/featurestates/` | pull, plan, drift, apply, stale | Each flag's on/off, value, variant weights and last change, per environment |
 | `PATCH /environments/<key>/featurestates/<id>/` | apply | Change a flag's on/off and value |
 | `POST /projects/<id>/features/` | apply | Create a flag that's new in YAML |
 | `GET /projects/<id>/segments/` | pull, plan, drift, apply | Find segments by name |
@@ -162,6 +167,7 @@ FlagOps talks to the **Flagsmith Admin API** of a self-hosted instance, authenti
 | `DELETE /features/feature-segments/<id>/` | apply | Remove a segment override |
 | `POST /features/feature-segments/update-priorities/` | apply | Put overrides in the order YAML lists them |
 | `GET /projects/<id>/tags/` | stale | Skip flags tagged `permanent` |
+| `GET`, `POST /environments/<key>/api-keys/` | setup-github --create-keys | List and create the read-only server-side keys |
 
 With read-only keys, segment overrides and their priorities come from the environment document too. Segment rules and per-user (identity) overrides are left alone.
 
@@ -169,7 +175,7 @@ With read-only keys, segment overrides and their priorities come from the enviro
 
 - Tested in CI against self-hosted Flagsmith 2.200.0 and 2.295.2.
 - Segment rules and identity overrides are not managed.
-- Multivariate options are made, changed and deleted in Flagsmith; YAML only sets their weights per environment. A flag without `variants` keeps the weights set in Flagsmith, and the plan comment says so when its control value changes. Weights inside segment overrides are left alone.
+- Multivariate options are made, changed and deleted in Flagsmith; YAML only sets their weights per environment. A flag without `variants` keeps the weights set in Flagsmith, and the plan comment says so whenever such a flag changes. Weights inside segment overrides are left alone.
 - With read-only keys, an option with no weight record in an environment (Flagsmith deletes the record when an API call leaves the option out) can't be told apart from no option at all. `plan` and `drift` count it as 0%; `apply`, with the admin key, stops if the option doesn't exist.
 - Environments that use feature versioning (v2) can be planned and checked for drift (segment overrides included, with the admin key or read-only keys; CI tests this), but if a run would change one, `apply` stops before changing anything in any environment.
 - An override and its order are separate calls, so if `apply` stops halfway, a new override can briefly sit at the end of the list. Run `apply` again.

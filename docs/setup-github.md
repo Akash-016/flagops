@@ -97,7 +97,7 @@ This uses the [GitHub CLI](https://cli.github.com) (`gh auth login` first, with 
 flagops setup-github --create-keys --reviewer your-teammate
 ```
 
-It shows its plan and asks before changing anything. With `--create-keys` it reuses the read-only "flagops-ci" keys in Flagsmith when it can see them, and creates the rest. Then it sets:
+It shows its plan and asks before it changes anything on GitHub. With `--create-keys` it first reuses the read-only "flagops-ci" keys in Flagsmith when it can see them, and creates the rest, before it asks. Then it sets:
 
 - the variable and both secrets;
 - both environments, limited to the repository's default branch;
@@ -108,11 +108,11 @@ It also removes deployment branch policies other than the default branch from bo
 
 When code owner review is on, it reads CODEOWNERS where GitHub does (`.github/CODEOWNERS`, then `CODEOWNERS`, then `docs/CODEOWNERS`, from the top of the repository) and warns if, by GitHub's rule that the last matching line wins, you are the only owner of the apply workflow, of CODEOWNERS itself, or of other files (`* @you`), because then nobody else can approve changes to them.
 
-It also turns off "Allow GitHub Actions to create and approve pull requests" and sets the `GITHUB_TOKEN` default permissions to read, so no workflow can approve a flags pull request in place of a person. If an organization policy controls these settings, it asks you to check them by hand.
+It also turns off "Allow GitHub Actions to create and approve pull requests" and sets the `GITHUB_TOKEN` default permissions to read, so no workflow can approve a flags pull request in place of a person. If it can't read these settings, it asks you to check them by hand; if an organization or enterprise policy blocks the change, it stops with an error saying to change them there.
 
 Running it again updates the same settings instead of adding copies.
 
-Left for you: run `init` first if you haven't (for `CODEOWNERS`), then open a pull request that adds `flags/`.
+Left for you: run `init` first if you haven't (for `CODEOWNERS`), then open a pull request that adds `flags/`. In a team repository, list your reviewers in `CODEOWNERS` too, or nobody can approve your workflow changes. If admin bypass stays on, turn off "Allow administrators to bypass" on `production` once a teammate can approve.
 
 ## Solo or team
 

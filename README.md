@@ -80,7 +80,7 @@ Run steps 2 to 5 at the top of the repository that will hold your `flags/` folde
 
 ## Solo or team
 
-`setup-github` sets up a team repository if you name a teammate with `--reviewer`, if anyone else can write to the repository, or if it can't read the collaborators. Only when nobody else can write does it set up a solo one.
+`setup-github` sets up a team repository if you name a teammate with write access with `--reviewer`, if anyone else can write to the repository, or if it can't read the collaborators. Only when nobody else can write does it set up a solo one.
 
 | | Solo | Team |
 |---|---|---|
