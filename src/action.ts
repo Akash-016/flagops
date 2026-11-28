@@ -5,8 +5,17 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { driftFailedMarkdown, guardOutput, planFailedMarkdown } from "./diff.js";
+import { parseSwitch } from "./inputs.js";
 
 const input = (name: string) => (process.env[`INPUT_${name}`] ?? "").trim();
+
+function flag(name: string, fallback: boolean): boolean {
+  try {
+    return parseSwitch(name.toLowerCase().replace(/_/g, "-"), input(name), fallback);
+  } catch (err) {
+    fail((err as Error).message);
+  }
+}
 
 function fail(message: string): never {
   console.log(`::error::${message}`);
@@ -48,7 +57,9 @@ if (!process.env.FLAGSMITH_API_URL?.trim()) {
 // Re-running an old workflow run reuses its commit. For apply that could put old flag files
 // back, so apply only runs if its flag files are the same as on the tip of its branch. Other
 // commits since (a README change, say) don't matter.
-if (command === "apply" && input("LATEST_ONLY") !== "false") {
+const latestOnly = flag("LATEST_ONLY", true);
+const allowProduction = flag("ALLOW_PRODUCTION", true);
+if (command === "apply" && latestOnly) {
   const ref = process.env.GITHUB_REF ?? "";
   const sha = process.env.GITHUB_SHA ?? "";
   const cwd = process.env.GITHUB_WORKSPACE ?? ".";
@@ -81,7 +92,7 @@ for (const env of input("ENVIRONMENTS").split(",").map((e) => e.trim()).filter(B
 for (const env of input("SKIP_ENVIRONMENTS").split(",").map((e) => e.trim()).filter(Boolean)) {
   args.push("--skip-env", env);
 }
-if (command === "apply" && input("ALLOW_PRODUCTION") === "false") args.push("--no-production");
+if (command === "apply" && !allowProduction) args.push("--no-production");
 
 const runnerTemp = process.env.RUNNER_TEMP ?? ".";
 const reportFile = path.join(runnerTemp, `flagops-${command}.md`);

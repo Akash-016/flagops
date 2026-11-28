@@ -1,6 +1,6 @@
 {
   "name": "flagops",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Manage Flagsmith flags like code: every change reviewed in a pull request.",
   "type": "module",
   "bin": {
@@ -12,6 +12,9 @@
     "build": "tsc --noEmit && esbuild src/cli.ts src/action.ts src/github.ts --bundle --platform=node --target=node20 --format=cjs --outdir=dist --out-extension:.js=.cjs --log-level=warning --log-override:empty-import-meta=silent",
     "test": "vitest run",
     "seed": "tsx scripts/seed.ts"
+  },
+  "engines": {
+    "node": ">=20"
   },
   "license": "MIT",
   "author": "Akash V",

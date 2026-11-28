@@ -13,14 +13,18 @@
 # Each apply checks that its flag files are still the ones on main, so re-running an old run
 # can't put old flag files back; to apply the current main again, use "Run workflow".
 #
-# The non-production job applies only the environments listed, and refuses (changing nothing)
-# if any of them looks like production. Add a new non-production environment to that list.
+# Every environment is applied by exactly one job. The non-production job applies only the
+# environments it lists, and refuses (changing nothing) if one of them looks like production.
+# The production job applies every other environment, so a new one (QA, Production EU) waits
+# for a reviewer until you add it to the non-production list. Keep the two lists the same.
 #
 # Only apply gets the admin key, and only through GitHub Environments limited to main,
 # so no pull request workflow can read it. Setup (Settings -> Environments):
 #   - "non-production": Deployment branches -> Selected branches -> main.
 #     Environment secret FLAGSMITH_ADMIN_KEY.
-#   - "production": the same, plus Required reviewers (who may approve production changes).
+#   - "production": the same, plus Required reviewers (who may approve production changes),
+#     Prevent self-review on, and Allow administrators to bypass off.
+#   (flagops setup-github does all of this.)
 # Don't keep FLAGSMITH_ADMIN_KEY as a repository secret. See "Security model" in the README.
 #
 # If Flagsmith is only reachable on a private network, use a self-hosted runner
@@ -62,7 +66,7 @@ jobs:
         uses: Akash-016/flagops@8f999fd384a932a91043133bdc5dda74b4929f2b # v1.4.0
         with:
           command: plan
-          environments: Production
+          skip-environments: Development, Staging # everything else, including environments added later
           comment: "false"
           api-url: ${{ vars.FLAGSMITH_API_URL }}
           admin-key: ${{ secrets.FLAGSMITH_ADMIN_KEY }}
@@ -78,6 +82,6 @@ jobs:
       - uses: Akash-016/flagops@8f999fd384a932a91043133bdc5dda74b4929f2b # v1.4.0: pinned, since this job holds the admin key
         with:
           command: apply
-          environments: Production
+          skip-environments: Development, Staging # everything else, including environments added later
           api-url: ${{ vars.FLAGSMITH_API_URL }}
           admin-key: ${{ secrets.FLAGSMITH_ADMIN_KEY }}

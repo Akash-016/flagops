@@ -1,12 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { mkdtempSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import YAML from "yaml";
-import { checklist, customize, githubRepo, WORKFLOWS, writeRepoFiles, writeWorkflows } from "./init.js";
+import { checklist, customize, githubOwnerType, githubRepo, WORKFLOWS, writeRepoFiles, writeWorkflows } from "./init.js";
 
 const templates = path.resolve(import.meta.dirname, "..", "examples", "workflows");
-const opts = { dir: "flags", production: "Production", force: false };
+const opts = { dir: "flags", nonProduction: ["Development", "Staging"], branch: "main", force: false };
 
 describe("flagops init", () => {
   it("writes the four example workflows, and keeps existing ones unless forced", async () => {
@@ -23,33 +23,111 @@ describe("flagops init", () => {
 
   it("adjusts the flag folder and production name, and the result is still valid YAML", () => {
     const apply = readFileSync(path.join(templates, "flagops-apply.yml"), "utf8");
-    const out = customize(apply, { dir: "config/flags", production: "Prod EU", force: false });
-    expect(out).toContain('environments: "Prod EU"');
-    expect(out).toContain("environments: Development, Staging");
+    const out = customize(apply, { dir: "config/flags", nonProduction: ["Dev", "QA"], branch: "main", force: false });
+    expect(out).toContain("  environments: \"Dev, QA\"");
+    expect(out).toContain("skip-environments: \"Dev, QA\"");
+    expect(out).not.toContain("Development, Staging");
     expect(out).toContain('allow-production: "false"');
     expect(out).toContain('- "config/flags/**"');
-    expect(out).not.toMatch(/environments: Production\b/);
     const workflow = YAML.parse(out);
     const steps = workflow.jobs["apply-non-production"].steps.filter((s: { with?: { command?: string } }) => s.with?.command);
     expect(steps.every((s: { with: { dir?: string } }) => s.with.dir === "config/flags")).toBe(true);
     expect(customize(apply, opts)).toContain("# Written by flagops init.");
   });
 
+  it("writes the repository's branch, and quotes anything YAML would misread", () => {
+    const apply = readFileSync(path.join(templates, "flagops-apply.yml"), "utf8");
+    const out = customize(apply, { dir: "flags", nonProduction: ["null"], branch: "master", force: false });
+    expect(out).toContain("branches: [master]");
+    expect(out).not.toContain("branches: [main]");
+    const workflow = YAML.parse(out);
+    expect(workflow.on.push.branches).toEqual(["master"]);
+    const nonProd = workflow.jobs["apply-non-production"].steps.find((st: { with?: { command?: string } }) => st.with?.command === "apply");
+    expect(nonProd.with.environments).toBe("null"); // a string, not YAML null
+    for (const odd of ["-", "1e3", "true", "Dev, QA"]) {
+      expect(() => YAML.parse(customize(apply, { dir: "flags", nonProduction: [odd], branch: "main", force: false }))).not.toThrow();
+    }
+    expect(checklist({ ...opts, branch: "trunk" })).toContain("limited to the trunk branch");
+  });
+
   it("takes $ in names literally", () => {
     const apply = readFileSync(path.join(templates, "flagops-apply.yml"), "utf8");
-    const out = customize(apply, { dir: "a$1b", production: "Prod$1x", force: false });
-    expect(out).toContain('environments: "Prod$1x"');
+    const out = customize(apply, { dir: "a$1b", nonProduction: ["Dev$1x"], branch: "main", force: false });
+    expect(out).toContain('environments: "Dev$1x"');
     expect(out).toContain('- "a$1b/**"');
     expect(() => YAML.parse(out)).not.toThrow();
   });
 
-  it("writes CODEOWNERS for .github/ and keeps .env out of Git, once", async () => {
+  const user = async () => "User" as const;
+  const org = async () => "Organization" as const;
+  const unknown = async () => undefined;
+  const codeownersIn = (repo: string) => readFileSync(path.join(repo, ".github", "CODEOWNERS"), "utf8");
+
+  it("writes CODEOWNERS for a user's .github/ and keeps .env out of Git, once", async () => {
     const repo = mkdtempSync(path.join(tmpdir(), "flagops-init-"));
     writeFileSync(path.join(repo, ".gitignore"), "node_modules");
-    expect(await writeRepoFiles(repo, "someone")).toEqual([".github/CODEOWNERS", ".gitignore (.env)"]);
-    expect(readFileSync(path.join(repo, ".github", "CODEOWNERS"), "utf8")).toContain("/.github/ @someone");
+    expect(await writeRepoFiles(repo, "someone", user)).toEqual({ written: [".github/CODEOWNERS", ".gitignore (.env)"], notes: [] });
+    expect(codeownersIn(repo)).toMatch(/^\/\.github\/ @someone$/m);
     expect(readFileSync(path.join(repo, ".gitignore"), "utf8")).toBe("node_modules\n.env\n");
-    expect(await writeRepoFiles(repo, "someone")).toEqual([]);
+    const lookup = vi.fn(org);
+    expect(await writeRepoFiles(repo, "someone", lookup)).toEqual({ written: [], notes: [] });
+    expect(lookup).not.toHaveBeenCalled();
+    expect(codeownersIn(repo)).toMatch(/^\/\.github\/ @someone$/m);
+  });
+
+  it("leaves an organization's CODEOWNERS rule commented out until a team is filled in", async () => {
+    const repo = mkdtempSync(path.join(tmpdir(), "flagops-init-"));
+    const { written, notes } = await writeRepoFiles(repo, "acme", org);
+    expect(written).toContain(".github/CODEOWNERS");
+    const text = codeownersIn(repo);
+    expect(text).toContain("# /.github/ @acme/<your-team>\n");
+    expect(text).not.toMatch(/^[^#]/m); // no active rule
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toContain("<your-team>");
+  });
+
+  it("assumes a user when the account type can't be looked up, and says so", async () => {
+    const repo = mkdtempSync(path.join(tmpdir(), "flagops-init-"));
+    const { written, notes } = await writeRepoFiles(repo, "someone", unknown);
+    expect(written).toContain(".github/CODEOWNERS");
+    expect(codeownersIn(repo)).toMatch(/^\/\.github\/ @someone$/m);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toContain("@someone/<team>");
+  });
+
+  it("writes no CODEOWNERS without a GitHub owner", async () => {
+    const repo = mkdtempSync(path.join(tmpdir(), "flagops-init-"));
+    const lookup = vi.fn(user);
+    expect(await writeRepoFiles(repo, undefined, lookup)).toEqual({ written: [".gitignore (.env)"], notes: [] });
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it("reads the account type from GitHub's public API, and gives up quietly on errors", async () => {
+    const answer = (status: number, body: unknown) => vi.fn(async () => new Response(JSON.stringify(body), { status }));
+    const real = globalThis.fetch;
+    try {
+      globalThis.fetch = answer(200, { type: "Organization" });
+      expect(await githubOwnerType("acme")).toBe("Organization");
+      expect((globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0][0]).toBe("https://api.github.com/users/acme");
+      globalThis.fetch = answer(200, { type: "User" });
+      expect(await githubOwnerType("someone")).toBe("User");
+      globalThis.fetch = answer(404, { message: "Not Found" });
+      expect(await githubOwnerType("nobody")).toBeUndefined();
+      globalThis.fetch = answer(403, { message: "API rate limit exceeded" });
+      expect(await githubOwnerType("someone")).toBeUndefined();
+      globalThis.fetch = vi.fn(async () => {
+        throw new TypeError("fetch failed");
+      });
+      expect(await githubOwnerType("someone")).toBeUndefined();
+    } finally {
+      globalThis.fetch = real;
+    }
+  });
+
+  it("adds reviewers to CODEOWNERS, so a teammate can approve the owner's workflow changes", async () => {
+    const repo = mkdtempSync(path.join(tmpdir(), "flagops-init-"));
+    await writeRepoFiles(repo, "someone", async () => "User", ["teammate", "someone"]);
+    expect(readFileSync(path.join(repo, ".github", "CODEOWNERS"), "utf8")).toContain("/.github/ @someone @teammate\n");
   });
 
   it("reads the repository from a git remote and links its settings", () => {

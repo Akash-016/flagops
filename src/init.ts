@@ -1,5 +1,5 @@
 // flagops init: put the four example workflows into a repo, adjusted to its flag folder and
-// production environment name, and list the GitHub settings that are left to do by hand.
+// non-production environments, and list the GitHub settings that are left to do by hand.
 
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -8,17 +8,26 @@ export const WORKFLOWS = ["flagops-validate.yml", "flagops-plan.yml", "flagops-a
 
 export interface InitOptions {
   dir: string; // folder with the flag files
-  production: string; // name of the production environment in Flagsmith
+  // Environments applied without approval. Every other environment (production, and any added
+  // later) is applied by the job that waits for a reviewer.
+  nonProduction: string[];
+  branch: string; // the branch apply runs on (the repository's default branch)
   force: boolean; // overwrite workflow files that already exist
 }
 
 // YAML-safe: plain words stay as they are, anything else is quoted.
-const yamlValue = (s: string) => (/^[A-Za-z0-9_.-]+$/.test(s) ? s : JSON.stringify(s));
+// Plain words stay as they are; anything YAML could read as something else (null, true, 1e3,
+// "-", "a, b") is quoted.
+const YAML_WORDS = /^(null|true|false|yes|no|on|off|y|n|~)$/i;
+const yamlValue = (s: string) => (/^[A-Za-z][A-Za-z0-9_.-]*$/.test(s) && !YAML_WORDS.test(s) ? s : JSON.stringify(s));
 
 export function customize(template: string, opts: InitOptions): string {
   let s = template.replace(/^# Copy to \.github\/workflows\/ in the repo that holds your flag files\.\n/, "# Written by flagops init.\n");
-  if (opts.production !== "Production") {
-    s = s.replace(/^(\s+environments:) Production\b/gm, (_, key: string) => `${key} ${yamlValue(opts.production)}`);
+  if (opts.branch !== "main") s = s.replace(/^(\s+branches:) \[main\]$/gm, (_, key: string) => `${key} [${yamlValue(opts.branch)}]`);
+  const list = opts.nonProduction.join(", ");
+  if (list !== "Development, Staging") {
+    // The same list in both jobs: applied by one, left out by the other.
+    s = s.replace(/^(\s+(?:skip-)?environments:) Development, Staging\b/gm, (_, key: string) => `${key} ${yamlValue(list)}`);
   }
   if (opts.dir !== "flags") {
     s = s.replace(/"flags\/\*\*"/g, () => JSON.stringify(`${opts.dir}/**`));
@@ -34,23 +43,73 @@ const exists = (file: string) =>
     () => false,
   );
 
+export type OwnerType = "User" | "Organization";
+
+// Whether a GitHub account is a user or an organization. GitHub's public API answers this
+// without a login. Returns undefined when it can't tell (offline, rate-limited, no such account).
+export async function githubOwnerType(owner: string): Promise<OwnerType | undefined> {
+  try {
+    const res = await fetch(`https://api.github.com/users/${encodeURIComponent(owner)}`, {
+      headers: { accept: "application/vnd.github+json", "user-agent": "flagops" },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return undefined;
+    const type = ((await res.json()) as { type?: unknown }).type;
+    return type === "User" || type === "Organization" ? type : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export interface RepoFiles {
+  written: string[]; // files written or changed
+  notes: string[]; // things the user should know or do next
+}
+
 // .github/CODEOWNERS, so workflow changes need a code owner's review (with the ruleset's
 // "require review from code owners"), and .env in .gitignore, so a local key file isn't committed.
-export async function writeRepoFiles(repoDir: string, owner: string | undefined): Promise<string[]> {
-  const done: string[] = [];
+// CODEOWNERS names a user as @login, but an organization only as @org/team: GitHub ignores a
+// bare @org, which would leave .github/ with no code owner.
+export async function writeRepoFiles(
+  repoDir: string,
+  owner: string | undefined,
+  lookupOwnerType: (owner: string) => Promise<OwnerType | undefined> = githubOwnerType,
+  reviewers: string[] = [],
+): Promise<RepoFiles> {
+  const extra = reviewers.filter((r) => r.toLowerCase() !== owner?.toLowerCase()).map((r) => ` @${r.replace(/^@/, "")}`).join("");
+  const written: string[] = [];
+  const notes: string[] = [];
   const codeowners = path.join(repoDir, ".github", "CODEOWNERS");
   if (owner && !(await exists(codeowners))) {
+    const type = await lookupOwnerType(owner);
+    const header = "# Changes to workflows (and to this file) need review from:\n";
+    let body: string;
+    if (type === "Organization") {
+      body =
+        `${header}# ${owner} is an organization, and GitHub only accepts a team here, not @${owner}.\n` +
+        `# Replace <your-team> with the team that reviews workflow changes, then remove the "# " below.\n` +
+        `# /.github/ @${owner}/<your-team>${extra}\n`;
+      notes.push(`.github/CODEOWNERS: ${owner} is an organization. Put your team's name in place of <your-team> and uncomment the rule.`);
+    } else {
+      body = `${header}/.github/ @${owner}${extra}\n`;
+      if (!type) {
+        notes.push(
+          `.github/CODEOWNERS: couldn't check whether ${owner} is a user or an organization, so it names @${owner} as a user. ` +
+            `If ${owner} is an organization, change it to @${owner}/<team>: GitHub ignores a bare @${owner}.`,
+        );
+      }
+    }
     await mkdir(path.dirname(codeowners), { recursive: true });
-    await writeFile(codeowners, `# Changes to workflows (and to this file) need review from:\n/.github/ @${owner}\n`, "utf8");
-    done.push(".github/CODEOWNERS");
+    await writeFile(codeowners, body, "utf8");
+    written.push(".github/CODEOWNERS");
   }
   const gitignore = path.join(repoDir, ".gitignore");
   const current = (await exists(gitignore)) ? await readFile(gitignore, "utf8") : "";
   if (!/^\.env$/m.test(current)) {
     await writeFile(gitignore, current + (current && !current.endsWith("\n") ? "\n" : "") + ".env\n", "utf8");
-    done.push(".gitignore (.env)");
+    written.push(".gitignore (.env)");
   }
-  return done;
+  return { written, notes };
 }
 
 export async function writeWorkflows(repoDir: string, templatesDir: string, opts: InitOptions): Promise<{ written: string[]; kept: string[] }> {
@@ -77,7 +136,6 @@ export function githubRepo(remoteUrl: string): string | undefined {
 
 export function checklist(opts: InitOptions, repo?: string): string {
   const settings = repo ? `https://github.com/${repo}/settings` : "your repository's Settings";
-  const prod = opts.production;
   return [
     "Left to do in GitHub. The quickest way: flagops setup-github --create-keys --reviewer <teammate>",
     "Or by hand (45-90 minutes; the README's quick start has details):",
@@ -86,14 +144,14 @@ export function checklist(opts: InitOptions, repo?: string): string {
     "     gh variable set FLAGSMITH_API_URL --body https://flagsmith.example.com/api/v1",
     "2. Secret FLAGSMITH_ENVIRONMENT_KEYS: one read-only server-side key per environment (Flagsmith: Environment settings -> SDK Keys), separated by spaces:",
     "     gh secret set FLAGSMITH_ENVIRONMENT_KEYS",
-    `3. Environments "non-production" and "production" (${repo ? `${settings}/environments` : "Settings -> Environments"}): both limited to the main branch, each with the secret FLAGSMITH_ADMIN_KEY:`,
+    `3. Environments "non-production" and "production" (${repo ? `${settings}/environments` : "Settings -> Environments"}): both limited to the ${opts.branch} branch, each with the secret FLAGSMITH_ADMIN_KEY:`,
     "     gh secret set FLAGSMITH_ADMIN_KEY --env non-production",
     "     gh secret set FLAGSMITH_ADMIN_KEY --env production",
     `   On "production" also add Required reviewers, turn on Prevent self-review, and turn off Allow administrators to bypass.`,
-    `4. A ruleset on main (${repo ? `${settings}/rules` : "Settings -> Rules"}): require a pull request, the "validate" check, and code owner review for /.github/.`,
+    `4. A ruleset on ${opts.branch} (${repo ? `${settings}/rules` : "Settings -> Rules"}): require a pull request, the "validate" check, and code owner review for /.github/ (init wrote .github/CODEOWNERS if it could tell your GitHub owner; commit it).`,
     `5. Export your flags and commit them: flagops pull --dir ${opts.dir}`,
     "",
-    `The apply workflow treats "${prod}" as production. Edit the environments list of its non-production job to match yours.`,
+    `The apply workflow applies ${opts.nonProduction.join(", ")} without approval and every other environment after a reviewer approves. To change that list, edit both jobs (or run init again with --non-production --force).`,
     "GitHub plans: in private repositories, environments need GitHub Pro, Team or Enterprise, and required reviewers need Enterprise. On GitHub Free, use a public repository.",
   ].join("\n");
 }

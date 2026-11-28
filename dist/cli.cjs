@@ -10943,7 +10943,7 @@ var program = new Command();
 
 // src/config.ts
 var import_dotenv = __toESM(require_dist(), 1);
-if (!process.env.GITHUB_ACTIONS) (0, import_dotenv.config)({ path: [".env", "../.env"], quiet: true });
+if (!process.env.GITHUB_ACTIONS) (0, import_dotenv.config)({ path: ".env", quiet: true });
 function getApiUrl() {
   return (process.env.FLAGSMITH_API_URL || "http://localhost:8000/api/v1").replace(/\/+$/, "");
 }
@@ -11087,6 +11087,23 @@ var FlagsmithClient = class {
       body: JSON.stringify({ name })
     });
     return created.key;
+  }
+  // The server-side keys of one environment. Read defensively: Flagsmith may answer with a plain
+  // list or with pages, and an item may leave out the key value.
+  async listServerKeys(envApiKey) {
+    const items = [];
+    let url2 = `${this.apiUrl}/environments/${envApiKey}/api-keys/`;
+    const seen = /* @__PURE__ */ new Set();
+    while (url2) {
+      if (seen.has(url2)) throw new Error(`Flagsmith paging loops back to ${url2}`);
+      seen.add(url2);
+      const page = await this.request(url2);
+      if (Array.isArray(page)) return items.concat(page);
+      const p = page ?? {};
+      if (Array.isArray(p.results)) items.push(...p.results);
+      url2 = p.next ? sameOrigin(p.next, this.apiUrl) : null;
+    }
+    return items;
   }
   // --- Segment overrides. Checked against Flagsmith 2.295.
   listSegments(projectId) {
@@ -31161,13 +31178,15 @@ function archiveConflicts(plans) {
   return [...seen.values()];
 }
 var changesLabel = (n) => `${n} change${n === 1 ? "" : "s"}`;
-var PROD_WORDS = ["prod", "production", "prd", "live"];
+var prodWord = (w) => w.startsWith("prod") && !(w.startsWith("product") && !w.startsWith("production")) || /^prd/.test(w) || w.startsWith("live") || w === "golive";
 function environmentRank(name) {
-  const words = name.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const folded = name.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const words = folded.split(/[^a-z0-9]+/).filter(Boolean);
   const negated = (i) => i > 0 && ["non", "pre"].includes(words[i - 1]);
-  if (words.some((w, i) => PROD_WORDS.includes(w) && !negated(i))) return 2;
-  if (words.some((w, i) => PROD_WORDS.includes(w) && negated(i))) return 1;
-  if (/stag|qa|test|uat|preprod|nonprod/.test(words.join(" "))) return 1;
+  const inner = (w) => /^(non|pre)(prod|prd|live)/.test(w);
+  if (words.some((w, i) => prodWord(w) && !negated(i))) return 2;
+  if (words.some((w, i) => prodWord(w) && negated(i) || inner(w))) return 1;
+  if (/stag|qa|test|uat/.test(words.join(" "))) return 1;
   return 0;
 }
 var isProduction = (name) => environmentRank(name) === 2;
@@ -31358,7 +31377,7 @@ function formatDriftMarkdown(plans) {
     lines.push("", `### ${code(p.environment)}`, "", "| Flag | In Git | Live in Flagsmith | |", "|---|---|---|---|");
     for (const c of p.changes) {
       const d = describeDrift(c);
-      lines.push(`| ${code(c.flag)} | ${d.git} | **${d.live}** | ${d.what} |`);
+      lines.push(`| ${c.kind === "environment" ? "(environment)" : code(c.flag)} | ${d.git} | **${d.live}** | ${d.what} |`);
     }
   }
   lines.push(
@@ -31380,7 +31399,7 @@ function formatDrift(plans) {
     lines.push(`${safe(p.environment)}:`);
     for (const c of p.changes) {
       const d = describeDrift(c);
-      lines.push(`  ${safe(c.flag)}: Git says ${plain(d.git)}, Flagsmith has ${plain(d.live)} (${d.what})`);
+      lines.push(`  ${c.kind === "environment" ? "(environment)" : safe(c.flag)}: Git says ${plain(d.git)}, Flagsmith has ${plain(d.live)} (${d.what})`);
     }
   }
   lines.push("", `Drift found in ${total} place${total === 1 ? "" : "s"}.`);
@@ -31400,7 +31419,9 @@ function formatPlan(plans, refs) {
   }
   const actions = countActions(plans);
   lines.push("");
-  lines.push(actions === 0 ? "Nothing to apply." : `${changesLabel(actions)} to apply.`);
+  const missing = missingEnvironments(plans);
+  if (missing.length > 0) lines.push(`Apply will stop, changing nothing: Flagsmith has no environment named ${missing.map(safe).join(", ")}.`);
+  else lines.push(actions === 0 ? "Nothing to apply." : `${changesLabel(actions)} to apply.`);
   return lines.join("\n");
 }
 
@@ -31766,11 +31787,14 @@ function describeAction(c) {
 var import_promises3 = require("node:fs/promises");
 var import_node_path4 = __toESM(require("node:path"), 1);
 var WORKFLOWS = ["flagops-validate.yml", "flagops-plan.yml", "flagops-apply.yml", "flagops-drift.yml"];
-var yamlValue = (s) => /^[A-Za-z0-9_.-]+$/.test(s) ? s : JSON.stringify(s);
+var YAML_WORDS = /^(null|true|false|yes|no|on|off|y|n|~)$/i;
+var yamlValue = (s) => /^[A-Za-z][A-Za-z0-9_.-]*$/.test(s) && !YAML_WORDS.test(s) ? s : JSON.stringify(s);
 function customize(template, opts) {
   let s = template.replace(/^# Copy to \.github\/workflows\/ in the repo that holds your flag files\.\n/, "# Written by flagops init.\n");
-  if (opts.production !== "Production") {
-    s = s.replace(/^(\s+environments:) Production\b/gm, (_, key) => `${key} ${yamlValue(opts.production)}`);
+  if (opts.branch !== "main") s = s.replace(/^(\s+branches:) \[main\]$/gm, (_, key) => `${key} [${yamlValue(opts.branch)}]`);
+  const list = opts.nonProduction.join(", ");
+  if (list !== "Development, Staging") {
+    s = s.replace(/^(\s+(?:skip-)?environments:) Development, Staging\b/gm, (_, key) => `${key} ${yamlValue(list)}`);
   }
   if (opts.dir !== "flags") {
     s = s.replace(/"flags\/\*\*"/g, () => JSON.stringify(`${opts.dir}/**`));
@@ -31783,23 +31807,54 @@ var exists = (file2) => (0, import_promises3.access)(file2).then(
   () => true,
   () => false
 );
-async function writeRepoFiles(repoDir, owner) {
-  const done = [];
+async function githubOwnerType(owner) {
+  try {
+    const res = await fetch(`https://api.github.com/users/${encodeURIComponent(owner)}`, {
+      headers: { accept: "application/vnd.github+json", "user-agent": "flagops" },
+      signal: AbortSignal.timeout(5e3)
+    });
+    if (!res.ok) return void 0;
+    const type = (await res.json()).type;
+    return type === "User" || type === "Organization" ? type : void 0;
+  } catch {
+    return void 0;
+  }
+}
+async function writeRepoFiles(repoDir, owner, lookupOwnerType = githubOwnerType, reviewers = []) {
+  const extra = reviewers.filter((r) => r.toLowerCase() !== owner?.toLowerCase()).map((r) => ` @${r.replace(/^@/, "")}`).join("");
+  const written = [];
+  const notes = [];
   const codeowners = import_node_path4.default.join(repoDir, ".github", "CODEOWNERS");
   if (owner && !await exists(codeowners)) {
+    const type = await lookupOwnerType(owner);
+    const header = "# Changes to workflows (and to this file) need review from:\n";
+    let body;
+    if (type === "Organization") {
+      body = `${header}# ${owner} is an organization, and GitHub only accepts a team here, not @${owner}.
+# Replace <your-team> with the team that reviews workflow changes, then remove the "# " below.
+# /.github/ @${owner}/<your-team>${extra}
+`;
+      notes.push(`.github/CODEOWNERS: ${owner} is an organization. Put your team's name in place of <your-team> and uncomment the rule.`);
+    } else {
+      body = `${header}/.github/ @${owner}${extra}
+`;
+      if (!type) {
+        notes.push(
+          `.github/CODEOWNERS: couldn't check whether ${owner} is a user or an organization, so it names @${owner} as a user. If ${owner} is an organization, change it to @${owner}/<team>: GitHub ignores a bare @${owner}.`
+        );
+      }
+    }
     await (0, import_promises3.mkdir)(import_node_path4.default.dirname(codeowners), { recursive: true });
-    await (0, import_promises3.writeFile)(codeowners, `# Changes to workflows (and to this file) need review from:
-/.github/ @${owner}
-`, "utf8");
-    done.push(".github/CODEOWNERS");
+    await (0, import_promises3.writeFile)(codeowners, body, "utf8");
+    written.push(".github/CODEOWNERS");
   }
   const gitignore = import_node_path4.default.join(repoDir, ".gitignore");
   const current = await exists(gitignore) ? await (0, import_promises3.readFile)(gitignore, "utf8") : "";
   if (!/^\.env$/m.test(current)) {
     await (0, import_promises3.writeFile)(gitignore, current + (current && !current.endsWith("\n") ? "\n" : "") + ".env\n", "utf8");
-    done.push(".gitignore (.env)");
+    written.push(".gitignore (.env)");
   }
-  return done;
+  return { written, notes };
 }
 async function writeWorkflows(repoDir, templatesDir, opts) {
   const out = import_node_path4.default.join(repoDir, ".github", "workflows");
@@ -31822,7 +31877,6 @@ function githubRepo(remoteUrl) {
 }
 function checklist(opts, repo) {
   const settings = repo ? `https://github.com/${repo}/settings` : "your repository's Settings";
-  const prod = opts.production;
   return [
     "Left to do in GitHub. The quickest way: flagops setup-github --create-keys --reviewer <teammate>",
     "Or by hand (45-90 minutes; the README's quick start has details):",
@@ -31831,14 +31885,14 @@ function checklist(opts, repo) {
     "     gh variable set FLAGSMITH_API_URL --body https://flagsmith.example.com/api/v1",
     "2. Secret FLAGSMITH_ENVIRONMENT_KEYS: one read-only server-side key per environment (Flagsmith: Environment settings -> SDK Keys), separated by spaces:",
     "     gh secret set FLAGSMITH_ENVIRONMENT_KEYS",
-    `3. Environments "non-production" and "production" (${repo ? `${settings}/environments` : "Settings -> Environments"}): both limited to the main branch, each with the secret FLAGSMITH_ADMIN_KEY:`,
+    `3. Environments "non-production" and "production" (${repo ? `${settings}/environments` : "Settings -> Environments"}): both limited to the ${opts.branch} branch, each with the secret FLAGSMITH_ADMIN_KEY:`,
     "     gh secret set FLAGSMITH_ADMIN_KEY --env non-production",
     "     gh secret set FLAGSMITH_ADMIN_KEY --env production",
     `   On "production" also add Required reviewers, turn on Prevent self-review, and turn off Allow administrators to bypass.`,
-    `4. A ruleset on main (${repo ? `${settings}/rules` : "Settings -> Rules"}): require a pull request, the "validate" check, and code owner review for /.github/.`,
+    `4. A ruleset on ${opts.branch} (${repo ? `${settings}/rules` : "Settings -> Rules"}): require a pull request, the "validate" check, and code owner review for /.github/ (init wrote .github/CODEOWNERS if it could tell your GitHub owner; commit it).`,
     `5. Export your flags and commit them: flagops pull --dir ${opts.dir}`,
     "",
-    `The apply workflow treats "${prod}" as production. Edit the environments list of its non-production job to match yours.`,
+    `The apply workflow applies ${opts.nonProduction.join(", ")} without approval and every other environment after a reviewer approves. To change that list, edit both jobs (or run init again with --non-production --force).`,
     "GitHub plans: in private repositories, environments need GitHub Pro, Team or Enterprise, and required reviewers need Enterprise. On GitHub Free, use a public repository."
   ].join("\n");
 }
@@ -31878,22 +31932,28 @@ function run(gh, args, input2) {
   const r = gh(args, input2);
   if (r.status !== 0) throw new SetupError(`gh ${args.slice(0, 3).join(" ")}: ${explain("", r.stderr + r.stdout)}`);
 }
-function environment(gh, repo, name, reviewerIds, blockAdminBypass = false) {
+function defaultBranch(gh, repo) {
+  const info = api(gh, "GET", `repos/${repo}`);
+  const branch = info?.default_branch;
+  if (typeof branch !== "string" || branch === "") throw new SetupError(`GET repos/${repo}: GitHub didn't say which branch is the default`);
+  return branch;
+}
+function environment(gh, repo, name, branch, reviewerIds, blockAdminBypass) {
   const body = {
     deployment_branch_policy: { protected_branches: false, custom_branch_policies: true }
   };
-  if (blockAdminBypass) body.can_admins_bypass = false;
+  if (blockAdminBypass !== void 0) body.can_admins_bypass = !blockAdminBypass;
   if (reviewerIds.length > 0) {
     body.reviewers = reviewerIds.map((id) => ({ type: "User", id }));
     body.prevent_self_review = true;
   }
   api(gh, "PUT", `repos/${repo}/environments/${name}`, body);
   const policies = api(gh, "GET", `repos/${repo}/environments/${name}/deployment-branch-policies`);
-  if (!policies.branch_policies.some((p) => p.name === "main")) {
-    api(gh, "POST", `repos/${repo}/environments/${name}/deployment-branch-policies`, { name: "main", type: "branch" });
+  if (!policies.branch_policies.some((p) => p.name === branch && (p.type ?? "branch") === "branch")) {
+    api(gh, "POST", `repos/${repo}/environments/${name}/deployment-branch-policies`, { name: branch, type: "branch" });
   }
 }
-function rulesetBody(approvals) {
+function rulesetBody(approvals, codeOwnerReview = true) {
   return {
     name: RULESET_NAME,
     target: "branch",
@@ -31907,7 +31967,7 @@ function rulesetBody(approvals) {
         parameters: {
           required_approving_review_count: approvals,
           dismiss_stale_reviews_on_push: true,
-          require_code_owner_review: true,
+          require_code_owner_review: codeOwnerReview,
           require_last_push_approval: false,
           required_review_thread_resolution: false
         }
@@ -31919,8 +31979,17 @@ function rulesetBody(approvals) {
     ]
   };
 }
+function rulesetTitle(o, branch) {
+  const rest = `the "validate" check, no force-push or deletion`;
+  const head = `Ruleset "${RULESET_NAME}" on the default branch (${branch}): `;
+  if (!o.solo) return head + `pull requests with ${o.approvals} approval${o.approvals === 1 ? "" : "s"} and code owner review, ${rest}`;
+  if (o.approvals === 0) return head + `you're the only maintainer, so pull requests need no approval; add --reviewer <teammate> for real review. Also ${rest}`;
+  return head + `pull requests with ${o.approvals} approval${o.approvals === 1 ? "" : "s"}, no code owner review, ${rest}. Warning: you're the only maintainer and can't approve your own pull requests, so you may be unable to merge; use --approvals 0 or add --reviewer <teammate>`;
+}
 function planSetup(gh, o) {
   const reviewerIds = () => o.reviewers.map((login) => api(gh, "GET", `users/${login}`).id);
+  const branch = defaultBranch(gh, o.repo);
+  const ruleset = rulesetBody(o.approvals, !o.solo);
   return [
     {
       title: `Variable FLAGSMITH_API_URL = ${o.apiUrl}`,
@@ -31931,25 +32000,25 @@ function planSetup(gh, o) {
       run: () => run(gh, ["secret", "set", "FLAGSMITH_ENVIRONMENT_KEYS", "--repo", o.repo], o.environmentKeys.join(" "))
     },
     {
-      title: `Environment "non-production": deployments from main only, secret FLAGSMITH_ADMIN_KEY`,
+      title: `Environment "non-production": deployments from ${branch} only, secret FLAGSMITH_ADMIN_KEY`,
       run: () => {
-        environment(gh, o.repo, "non-production", []);
+        environment(gh, o.repo, "non-production", branch, []);
         run(gh, ["secret", "set", "FLAGSMITH_ADMIN_KEY", "--env", "non-production", "--repo", o.repo], o.adminKey);
       }
     },
     {
-      title: `Environment "production": deployments from main only, secret FLAGSMITH_ADMIN_KEY` + (o.reviewers.length > 0 ? `, required reviewers ${o.reviewers.join(", ")}, self-review blocked` : ", no reviewers (add --reviewer)") + (o.blockAdminBypass ? ", no admin bypass" : ""),
+      title: `Environment "production": deployments from ${branch} only, secret FLAGSMITH_ADMIN_KEY` + (o.reviewers.length > 0 ? `, required reviewers ${o.reviewers.join(", ")}, self-review blocked` : ", no reviewers (add --reviewer)") + (o.blockAdminBypass ? ", no admin bypass" : ""),
       run: () => {
-        environment(gh, o.repo, "production", reviewerIds(), o.blockAdminBypass);
+        environment(gh, o.repo, "production", branch, reviewerIds(), o.blockAdminBypass);
         run(gh, ["secret", "set", "FLAGSMITH_ADMIN_KEY", "--env", "production", "--repo", o.repo], o.adminKey);
       }
     },
     {
-      title: `Ruleset "${RULESET_NAME}": pull requests with ${o.approvals} approval${o.approvals === 1 ? "" : "s"} and code owner review, the "validate" check, no force-push or deletion`,
+      title: rulesetTitle(o, branch),
       run: () => {
         const existing = api(gh, "GET", `repos/${o.repo}/rulesets`).find((r) => r.name === RULESET_NAME);
-        if (existing) api(gh, "PUT", `repos/${o.repo}/rulesets/${existing.id}`, rulesetBody(o.approvals));
-        else api(gh, "POST", `repos/${o.repo}/rulesets`, rulesetBody(o.approvals));
+        if (existing) api(gh, "PUT", `repos/${o.repo}/rulesets/${existing.id}`, ruleset);
+        else api(gh, "POST", `repos/${o.repo}/rulesets`, ruleset);
       }
     }
   ];
@@ -31968,6 +32037,35 @@ function runSetup(steps, log) {
     }
   }
   return { done };
+}
+function usable(k, name, now) {
+  if (k.name !== name || k.active === false) return false;
+  return !k.expires_at || !(Date.parse(k.expires_at) <= now);
+}
+async function ensureServerKeys(client2, environments, name, now = Date.now()) {
+  const keys = [];
+  const notes = [];
+  let reused = 0;
+  let created = 0;
+  for (const env of environments) {
+    let existing = [];
+    try {
+      existing = await client2.listServerKeys(env.api_key);
+    } catch (err) {
+      notes.push(`Couldn't list the keys of "${env.name}" (${err.message}), so created a new one.`);
+    }
+    const matches = (Array.isArray(existing) ? existing : []).filter((k) => k && usable(k, name, now));
+    const found = matches.find((k) => typeof k.key === "string" && k.key !== "");
+    if (found) {
+      keys.push(found.key);
+      reused++;
+      continue;
+    }
+    if (matches.length > 0) notes.push(`Flagsmith lists a "${name}" key for "${env.name}" but not its value, so created a new one.`);
+    keys.push(await client2.createServerKey(env.api_key, name));
+    created++;
+  }
+  return { keys, reused, created, notes };
 }
 
 // src/cli.ts
@@ -31997,20 +32095,32 @@ async function resolveProject(fs2, wanted) {
     `Several projects found. Pick one with --project: ${projects.map((p) => `${p.id} (${p.name})`).join(", ")}`
   );
 }
-program2.command("init").description("Add the FlagOps GitHub workflows to this repo and list the setup steps left to do").option("-d, --dir <dir>", "folder for the flag files", "flags").option("--production <name>", "name of your production environment in Flagsmith", "Production").option("--force", "overwrite workflow files that already exist").action(async (opts) => {
-  const options = { dir: opts.dir, production: opts.production, force: Boolean(opts.force) };
+program2.command("init").description("Add the FlagOps GitHub workflows to this repo and list the setup steps left to do").option("-d, --dir <dir>", "folder for the flag files", "flags").option("--non-production <names>", "comma-separated environments applied without approval; every other one waits for a reviewer", "Development, Staging").option("--force", "overwrite workflow files that already exist").option("--branch <name>", "branch that apply runs on (default: the remote's default branch, else main)").option("--reviewer <login>", "teammate who also reviews workflow changes, added to CODEOWNERS (repeat for more)", collect).action(async (opts) => {
+  const nonProduction = opts.nonProduction.split(",").map((e) => e.trim()).filter(Boolean);
+  if (nonProduction.length === 0) throw new Error("--non-production needs at least one environment name");
+  const prodLike = nonProduction.filter(isProduction);
+  if (prodLike.length > 0) throw new Error(`${prodLike.join(", ")} looks like production; it must not be applied without approval.`);
+  const head = (0, import_node_child_process3.spawnSync)("git", ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], { encoding: "utf8" }).stdout?.trim() ?? "";
+  const branch = opts.branch ?? (head.startsWith("origin/") ? head.slice("origin/".length) : "main");
+  const options = { dir: opts.dir, nonProduction, branch, force: Boolean(opts.force) };
   const here = typeof __dirname === "string" ? __dirname : import_node_path5.default.dirname((0, import_node_url.fileURLToPath)(import_meta.url));
   const { written, kept } = await writeWorkflows(".", import_node_path5.default.resolve(here, "..", "examples", "workflows"), options);
   for (const name of written) console.log(`  wrote .github/workflows/${name}`);
   for (const name of kept) console.log(`  kept  .github/workflows/${name} (already there; --force overwrites it)`);
   const remote = (0, import_node_child_process3.spawnSync)("git", ["config", "--get", "remote.origin.url"], { encoding: "utf8" }).stdout ?? "";
   const repo = githubRepo(remote);
-  for (const file2 of await writeRepoFiles(".", repo?.split("/")[0])) console.log(`  wrote ${file2}`);
+  const files = await writeRepoFiles(".", repo?.split("/")[0], void 0, opts.reviewer ?? []);
+  for (const file2 of files.written) console.log(`  wrote ${file2}`);
+  for (const note of files.notes) console.log(`
+Note: ${note}`);
+  if (kept.length > 0) console.log("\nKept files weren't changed, so they may not match the list below. Run with --force to rewrite them.");
   console.log("\n" + checklist(options, repo));
 });
-program2.command("setup-github").description("Set up the GitHub side for this repo with the gh CLI: variable, secrets, environments, ruleset").option("--repo <owner/name>", "GitHub repository (default: this folder's origin remote)").option("-p, --project <id-or-name>", "Flagsmith project").option("--reviewer <login>", "GitHub user who may approve production (repeat for more)", collect).option("--approvals <n>", "approvals a pull request to main needs", "1").option("--create-keys", "create the read-only server-side keys in Flagsmith (otherwise FLAGSMITH_ENVIRONMENT_KEYS is used)").option("-y, --yes", "don't ask for confirmation").action(async (opts) => {
-  const approvals = Number(opts.approvals);
-  if (!Number.isInteger(approvals) || approvals < 0 || approvals > 6) throw new Error("--approvals must be a whole number from 0 to 6");
+program2.command("setup-github").description("Set up the GitHub side for this repo with the gh CLI: variable, secrets, environments, ruleset").option("--repo <owner/name>", "GitHub repository (default: this folder's origin remote)").option("-p, --project <id-or-name>", "Flagsmith project").option("--reviewer <login>", "GitHub user who may approve production (repeat for more)", collect).option("--approvals <n>", "approvals a pull request to the default branch needs (default: 1 with a teammate reviewer, 0 when you're the only maintainer)").option("--create-keys", "create the read-only server-side keys in Flagsmith (otherwise FLAGSMITH_ENVIRONMENT_KEYS is used)").option("-y, --yes", "don't ask for confirmation").action(async (opts) => {
+  const givenApprovals = opts.approvals === void 0 ? void 0 : opts.approvals.trim() === "" ? Number.NaN : Number(opts.approvals);
+  if (givenApprovals !== void 0 && (!Number.isInteger(givenApprovals) || givenApprovals < 0 || givenApprovals > 6)) {
+    throw new Error("--approvals must be a whole number from 0 to 6");
+  }
   if (realGh(["auth", "status"]).status !== 0) throw new Error("The GitHub CLI isn't installed or logged in. Install it from https://cli.github.com, then run: gh auth login");
   const remote = (0, import_node_child_process3.spawnSync)("git", ["config", "--get", "remote.origin.url"], { encoding: "utf8" }).stdout ?? "";
   const repo = opts.repo ?? githubRepo(remote);
@@ -32020,9 +32130,10 @@ program2.command("setup-github").description("Set up the GitHub side for this re
   const fs2 = client();
   if (opts.createKeys) {
     const project = await resolveProject(fs2, opts.project);
-    environmentKeys = [];
-    for (const env of await fs2.listEnvironments(project.id)) environmentKeys.push(await fs2.createServerKey(env.api_key, "flagops-ci"));
-    console.log(`Created ${environmentKeys.length} read-only server-side keys in Flagsmith (named "flagops-ci").`);
+    const keys = await ensureServerKeys(fs2, await fs2.listEnvironments(project.id), "flagops-ci");
+    environmentKeys = keys.keys;
+    for (const note of keys.notes) console.log(`Note: ${note}`);
+    console.log(`Read-only server-side keys in Flagsmith (named "flagops-ci"): ${keys.reused} reused, ${keys.created} created.`);
   } else if (environmentKeys.length === 0) {
     throw new Error("No read-only keys: set FLAGSMITH_ENVIRONMENT_KEYS, or add --create-keys to create them in Flagsmith.");
   }
@@ -32031,12 +32142,15 @@ program2.command("setup-github").description("Set up the GitHub side for this re
   }
   const reviewers = opts.reviewer ?? [];
   const me = realGh(["api", "user", "--jq", ".login"]).stdout.trim();
+  if (!me) throw new Error("Couldn't read your GitHub login (gh api user). Check gh auth status and try again.");
   if (reviewers.length === 0) console.log("Note: no --reviewer given, so production won't wait for an approval.");
   if (reviewers.length === 1 && reviewers[0].toLowerCase() === me.toLowerCase()) {
     console.log("Note: you're the only reviewer, and self-review is blocked, so you can't approve your own production changes. Add a teammate with --reviewer.");
   }
   const blockAdminBypass = reviewers.some((r) => r.toLowerCase() !== me.toLowerCase());
-  const steps = planSetup(realGh, { repo, apiUrl, adminKey, environmentKeys, reviewers, approvals, blockAdminBypass });
+  const solo = !blockAdminBypass;
+  const approvals = givenApprovals ?? (solo ? 0 : 1);
+  const steps = planSetup(realGh, { repo, apiUrl, adminKey, environmentKeys, reviewers, approvals, blockAdminBypass, solo });
   console.log(`
 Plan for ${repo}:`);
   for (const step of steps) console.log(`  - ${step.title}`);
@@ -32059,7 +32173,7 @@ Stopped after ${result.done} of ${steps.length} steps. Fix the cause and run it 
   }
   console.log(
     `
-Done. Still to do by hand: add a CODEOWNERS file (for example "/.github/ @your-team")` + (blockAdminBypass ? "" : ', turn off "Allow administrators to bypass" on the production environment once a teammate can approve') + ", then run flagops pull and commit the flag files."
+Done. Still to do by hand: check .github/CODEOWNERS (flagops init writes it; GitHub needs @user or @org/team)` + (solo ? "" : `. List your reviewers there too (for example /.github/ @${me || "you"} @${reviewers.find((r) => r.toLowerCase() !== me.toLowerCase()) ?? "teammate"}), or nobody can approve your workflow changes`) + (blockAdminBypass ? "" : ', turn off "Allow administrators to bypass" on the production environment once a teammate can approve') + ", then run flagops pull and commit the flag files."
   );
 });
 program2.command("check").description("Check the connection to Flagsmith").action(async () => {
@@ -32188,11 +32302,11 @@ program2.command("apply").description("Make Flagsmith match the YAML files (neve
   const fs2 = client();
   const project = await resolveProject(fs2, opts.project);
   const plans = await buildPlans(adminSource(fs2, project.id), opts.dir, opts.env, opts.skipEnv);
-  if (!opts.production || (opts.skipEnv?.length ?? 0) > 0) {
+  if (!opts.production) {
     const prod = plans.filter((p) => isProduction(p.environment)).map((p) => p.environment);
     if (prod.length > 0) {
       throw new Error(
-        `${prod.join(", ")} looks like production, and this apply doesn't apply production (--no-production or --skip-env). Nothing changed. List it in the production job instead.`
+        `${prod.join(", ")} looks like production, and this apply doesn't apply production (--no-production). Nothing changed. Leave it to the production job.`
       );
     }
   }

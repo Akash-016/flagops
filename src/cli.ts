@@ -27,7 +27,7 @@ import { adminSource, buildPlans, keySource, readFlagFiles, type LiveSource } fr
 import { applyPlans } from "./apply.js";
 import { checklist, githubRepo, writeRepoFiles, writeWorkflows } from "./init.js";
 import { fileURLToPath } from "node:url";
-import { planSetup, realGh, runSetup } from "./setup.js";
+import { ensureServerKeys, planSetup, realGh, runSetup } from "./setup.js";
 import { spawnSync } from "node:child_process";
 
 for (const method of ["log", "error"] as const) {
@@ -66,10 +66,19 @@ program
   .command("init")
   .description("Add the FlagOps GitHub workflows to this repo and list the setup steps left to do")
   .option("-d, --dir <dir>", "folder for the flag files", "flags")
-  .option("--production <name>", "name of your production environment in Flagsmith", "Production")
+  .option("--non-production <names>", "comma-separated environments applied without approval; every other one waits for a reviewer", "Development, Staging")
   .option("--force", "overwrite workflow files that already exist")
-  .action(async (opts: { dir: string; production: string; force?: boolean }) => {
-    const options = { dir: opts.dir, production: opts.production, force: Boolean(opts.force) };
+  .option("--branch <name>", "branch that apply runs on (default: the remote's default branch, else main)")
+  .option("--reviewer <login>", "teammate who also reviews workflow changes, added to CODEOWNERS (repeat for more)", collect)
+  .action(async (opts: { dir: string; nonProduction: string; force?: boolean; branch?: string; reviewer?: string[] }) => {
+    const nonProduction = opts.nonProduction.split(",").map((e) => e.trim()).filter(Boolean);
+    if (nonProduction.length === 0) throw new Error("--non-production needs at least one environment name");
+    const prodLike = nonProduction.filter(isProduction);
+    if (prodLike.length > 0) throw new Error(`${prodLike.join(", ")} looks like production; it must not be applied without approval.`);
+    // The branch apply runs on: --branch, else the remote's default branch, else main.
+    const head = spawnSync("git", ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], { encoding: "utf8" }).stdout?.trim() ?? "";
+    const branch = opts.branch ?? (head.startsWith("origin/") ? head.slice("origin/".length) : "main");
+    const options = { dir: opts.dir, nonProduction, branch, force: Boolean(opts.force) };
     // The example workflows ship with FlagOps, next to dist/.
     const here = typeof __dirname === "string" ? __dirname : path.dirname(fileURLToPath(import.meta.url));
     const { written, kept } = await writeWorkflows(".", path.resolve(here, "..", "examples", "workflows"), options);
@@ -77,7 +86,10 @@ program
     for (const name of kept) console.log(`  kept  .github/workflows/${name} (already there; --force overwrites it)`);
     const remote = spawnSync("git", ["config", "--get", "remote.origin.url"], { encoding: "utf8" }).stdout ?? "";
     const repo = githubRepo(remote);
-    for (const file of await writeRepoFiles(".", repo?.split("/")[0])) console.log(`  wrote ${file}`);
+    const files = await writeRepoFiles(".", repo?.split("/")[0], undefined, opts.reviewer ?? []);
+    for (const file of files.written) console.log(`  wrote ${file}`);
+    for (const note of files.notes) console.log(`\nNote: ${note}`);
+    if (kept.length > 0) console.log("\nKept files weren't changed, so they may not match the list below. Run with --force to rewrite them.");
     console.log("\n" + checklist(options, repo));
   });
 
@@ -87,12 +99,14 @@ program
   .option("--repo <owner/name>", "GitHub repository (default: this folder's origin remote)")
   .option("-p, --project <id-or-name>", "Flagsmith project")
   .option("--reviewer <login>", "GitHub user who may approve production (repeat for more)", collect)
-  .option("--approvals <n>", "approvals a pull request to main needs", "1")
+  .option("--approvals <n>", "approvals a pull request to the default branch needs (default: 1 with a teammate reviewer, 0 when you're the only maintainer)")
   .option("--create-keys", "create the read-only server-side keys in Flagsmith (otherwise FLAGSMITH_ENVIRONMENT_KEYS is used)")
   .option("-y, --yes", "don't ask for confirmation")
-  .action(async (opts: { repo?: string; project?: string; reviewer?: string[]; approvals: string; createKeys?: boolean; yes?: boolean }) => {
-    const approvals = Number(opts.approvals);
-    if (!Number.isInteger(approvals) || approvals < 0 || approvals > 6) throw new Error("--approvals must be a whole number from 0 to 6");
+  .action(async (opts: { repo?: string; project?: string; reviewer?: string[]; approvals?: string; createKeys?: boolean; yes?: boolean }) => {
+    const givenApprovals = opts.approvals === undefined ? undefined : opts.approvals.trim() === "" ? Number.NaN : Number(opts.approvals);
+    if (givenApprovals !== undefined && (!Number.isInteger(givenApprovals) || givenApprovals < 0 || givenApprovals > 6)) {
+      throw new Error("--approvals must be a whole number from 0 to 6");
+    }
     if (realGh(["auth", "status"]).status !== 0) throw new Error("The GitHub CLI isn't installed or logged in. Install it from https://cli.github.com, then run: gh auth login");
     const remote = spawnSync("git", ["config", "--get", "remote.origin.url"], { encoding: "utf8" }).stdout ?? "";
     const repo = opts.repo ?? githubRepo(remote);
@@ -103,9 +117,10 @@ program
     const fs = client();
     if (opts.createKeys) {
       const project = await resolveProject(fs, opts.project);
-      environmentKeys = [];
-      for (const env of await fs.listEnvironments(project.id)) environmentKeys.push(await fs.createServerKey(env.api_key, "flagops-ci"));
-      console.log(`Created ${environmentKeys.length} read-only server-side keys in Flagsmith (named "flagops-ci").`);
+      const keys = await ensureServerKeys(fs, await fs.listEnvironments(project.id), "flagops-ci");
+      environmentKeys = keys.keys;
+      for (const note of keys.notes) console.log(`Note: ${note}`);
+      console.log(`Read-only server-side keys in Flagsmith (named "flagops-ci"): ${keys.reused} reused, ${keys.created} created.`);
     } else if (environmentKeys.length === 0) {
       throw new Error("No read-only keys: set FLAGSMITH_ENVIRONMENT_KEYS, or add --create-keys to create them in Flagsmith.");
     }
@@ -115,13 +130,17 @@ program
 
     const reviewers = opts.reviewer ?? [];
     const me = realGh(["api", "user", "--jq", ".login"]).stdout.trim();
+    if (!me) throw new Error("Couldn't read your GitHub login (gh api user). Check gh auth status and try again.");
     if (reviewers.length === 0) console.log("Note: no --reviewer given, so production won't wait for an approval.");
     if (reviewers.length === 1 && reviewers[0].toLowerCase() === me.toLowerCase()) {
       console.log("Note: you're the only reviewer, and self-review is blocked, so you can't approve your own production changes. Add a teammate with --reviewer.");
     }
 
     const blockAdminBypass = reviewers.some((r) => r.toLowerCase() !== me.toLowerCase());
-    const steps = planSetup(realGh, { repo, apiUrl, adminKey, environmentKeys, reviewers, approvals, blockAdminBypass });
+    // Same test as blockAdminBypass: without a teammate, nobody can approve your pull requests.
+    const solo = !blockAdminBypass;
+    const approvals = givenApprovals ?? (solo ? 0 : 1);
+    const steps = planSetup(realGh, { repo, apiUrl, adminKey, environmentKeys, reviewers, approvals, blockAdminBypass, solo });
     console.log(`\nPlan for ${repo}:`);
     for (const step of steps) console.log(`  - ${step.title}`);
     if (!opts.yes) {
@@ -141,7 +160,8 @@ program
       process.exit(1);
     }
     console.log(
-      `\nDone. Still to do by hand: add a CODEOWNERS file (for example "/.github/ @your-team")` +
+      `\nDone. Still to do by hand: check .github/CODEOWNERS (flagops init writes it; GitHub needs @user or @org/team)` +
+        (solo ? "" : `. List your reviewers there too (for example /.github/ @${me || "you"} @${reviewers.find((r) => r.toLowerCase() !== me.toLowerCase()) ?? "teammate"}), or nobody can approve your workflow changes`) +
         (blockAdminBypass ? "" : ', turn off "Allow administrators to bypass" on the production environment once a teammate can approve') +
         ", then run flagops pull and commit the flag files.",
     );
@@ -360,12 +380,12 @@ program
     const project = await resolveProject(fs, opts.project);
     const plans = await buildPlans(adminSource(fs, project.id), opts.dir, opts.env, opts.skipEnv);
     // A job without an approval step must never reach production, even one added later under a
-    // new name ("Production EU"). Skipping environments ("everything except Production") implies it.
-    if (!opts.production || (opts.skipEnv?.length ?? 0) > 0) {
+    // new name ("Production EU").
+    if (!opts.production) {
       const prod = plans.filter((p) => isProduction(p.environment)).map((p) => p.environment);
       if (prod.length > 0) {
         throw new Error(
-          `${prod.join(", ")} looks like production, and this apply doesn't apply production (--no-production or --skip-env). Nothing changed. List it in the production job instead.`,
+          `${prod.join(", ")} looks like production, and this apply doesn't apply production (--no-production). Nothing changed. Leave it to the production job.`,
         );
       }
     }

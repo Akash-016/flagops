@@ -15,6 +15,15 @@ export interface Environment {
   use_v2_feature_versioning?: boolean; // Admin API only
 }
 
+// A server-side key as Flagsmith lists it. Every field is optional because we read it defensively.
+export interface ServerKey {
+  id?: number;
+  name?: string;
+  key?: string;
+  active?: boolean;
+  expires_at?: string | null;
+}
+
 export interface Feature {
   id: number;
   name: string;
@@ -250,6 +259,24 @@ export class FlagsmithClient {
       body: JSON.stringify({ name }),
     });
     return created.key;
+  }
+
+  // The server-side keys of one environment. Read defensively: Flagsmith may answer with a plain
+  // list or with pages, and an item may leave out the key value.
+  async listServerKeys(envApiKey: string): Promise<ServerKey[]> {
+    const items: ServerKey[] = [];
+    let url: string | null = `${this.apiUrl}/environments/${envApiKey}/api-keys/`;
+    const seen = new Set<string>();
+    while (url) {
+      if (seen.has(url)) throw new Error(`Flagsmith paging loops back to ${url}`);
+      seen.add(url);
+      const page: unknown = await this.request<unknown>(url);
+      if (Array.isArray(page)) return items.concat(page as ServerKey[]);
+      const p = (page ?? {}) as Partial<Page<ServerKey>>;
+      if (Array.isArray(p.results)) items.push(...p.results);
+      url = p.next ? sameOrigin(p.next, this.apiUrl) : null;
+    }
+    return items;
   }
 
   // --- Segment overrides. Checked against Flagsmith 2.295.
