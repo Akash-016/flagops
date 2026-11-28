@@ -260,6 +260,7 @@ FlagOps makes Git the record of every flag change, and makes production changes 
 
 ## Limits
 
+- Tested in CI against self-hosted Flagsmith 2.200.0 and 2.295.2.
 - Segment rules, identity overrides and multivariate weights are not managed. For a multivariate flag FlagOps sets the control value, and the plan comment says that the variant weights still apply.
 - Environments that use feature versioning (v2) can be planned and checked for drift, but if a run would change one, `apply` stops before changing anything in any environment.
 - An override and its order are separate calls, so if `apply` stops halfway, a new override can briefly sit at the end of the list. Run `apply` again.
