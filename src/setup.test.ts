@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
-import { planSetup, RULESET_NAME, runSetup, type Gh, type SetupOptions } from "./setup.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { FlagsmithClient, type ServerKey } from "./flagsmith.js";
+import { ensureServerKeys, planSetup, RULESET_NAME, runSetup, type Gh, type KeyClient, type SetupOptions } from "./setup.js";
 
 const options: SetupOptions = {
   repo: "o/r",
@@ -9,15 +10,19 @@ const options: SetupOptions = {
   reviewers: ["teammate"],
   approvals: 1,
   blockAdminBypass: true,
+  solo: false,
 };
 
 // A fake gh: answers GET requests from \`state\`, records every call with its stdin.
-function fakeGh(state: { rulesets?: { id: number; name: string }[]; policies?: string[]; fail?: string } = {}) {
+function fakeGh(state: { rulesets?: { id: number; name: string }[]; policies?: string[]; fail?: string; branch?: string | null } = {}) {
   const calls: { args: string[]; input?: string }[] = [];
   const gh: Gh = (args, input) => {
     calls.push({ args, input });
     const path = args[0] === "api" ? args[5] : "";
     if (state.fail && args.join(" ").includes(state.fail)) return { status: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
+    if (path === "repos/o/r" && args[2] === "GET") {
+      return { status: 0, stdout: JSON.stringify(state.branch === null ? {} : { default_branch: state.branch ?? "main" }), stderr: "" };
+    }
     if (path === "users/teammate") return { status: 0, stdout: JSON.stringify({ id: 77 }), stderr: "" };
     if (path.endsWith("/deployment-branch-policies") && args[2] === "GET") {
       return { status: 0, stdout: JSON.stringify({ branch_policies: (state.policies ?? []).map((name) => ({ name })) }), stderr: "" };
@@ -86,5 +91,143 @@ describe("setup-github", () => {
     expect(result.done).toBe(2);
     expect(result.failed).toContain("need GitHub Pro, Team or Enterprise");
     expect(log.at(-1)).toContain("FAILED");
+  });
+
+  it("uses the repository's default branch, not a fixed main", () => {
+    const { gh, calls } = fakeGh({ branch: "trunk" });
+    const steps = planSetup(gh, options);
+    expect(steps[2].title).toContain("deployments from trunk only");
+    expect(steps[3].title).toContain("deployments from trunk only");
+    expect(steps[4].title).toContain("on the default branch (trunk)");
+    expect(runSetup(steps, () => {})).toEqual({ done: 5 });
+    expect(calls.filter((c) => c.args[2] === "POST" && c.args[5].endsWith("/deployment-branch-policies")).map(body)).toEqual([
+      { name: "trunk", type: "branch" },
+      { name: "trunk", type: "branch" },
+    ]);
+    const ruleset = calls.find((c) => c.args[2] === "POST" && c.args[5] === "repos/o/r/rulesets")!;
+    expect(body(ruleset).conditions.ref_name.include).toEqual(["~DEFAULT_BRANCH"]);
+
+    // A re-run with the trunk policy already there adds nothing.
+    const again = fakeGh({ branch: "trunk", policies: ["trunk"], rulesets: [{ id: 9, name: RULESET_NAME }] });
+    expect(runSetup(planSetup(again.gh, options), () => {}).failed).toBeUndefined();
+    expect(again.calls.some((c) => c.args[2] === "POST")).toBe(false);
+  });
+
+  it("stops before planning when GitHub doesn't name a default branch", () => {
+    expect(() => planSetup(fakeGh({ branch: null }).gh, options)).toThrow(/didn't say which branch is the default/);
+  });
+
+  it("keeps the strict ruleset when a teammate can review", () => {
+    const { gh, calls } = fakeGh();
+    const steps = planSetup(gh, options);
+    expect(steps[4].title).toBe(
+      `Ruleset "${RULESET_NAME}" on the default branch (main): pull requests with 1 approval and code owner review, the "validate" check, no force-push or deletion`,
+    );
+    runSetup(steps, () => {});
+    const pr = body(calls.find((c) => c.args[5] === "repos/o/r/rulesets" && c.args[2] === "POST")!).rules[2];
+    expect(pr.parameters).toMatchObject({ required_approving_review_count: 1, require_code_owner_review: true });
+  });
+
+  it("doesn't lock out a solo maintainer", () => {
+    const { gh, calls } = fakeGh();
+    const solo = { ...options, reviewers: [], blockAdminBypass: false, solo: true, approvals: 0 };
+    const steps = planSetup(gh, solo);
+    expect(steps[4].title).toBe(
+      `Ruleset "${RULESET_NAME}" on the default branch (main): you're the only maintainer, so pull requests need no approval; add --reviewer <teammate> for real review. Also the "validate" check, no force-push or deletion`,
+    );
+    expect(runSetup(steps, () => {})).toEqual({ done: 5 });
+    const pr = body(calls.find((c) => c.args[5] === "repos/o/r/rulesets" && c.args[2] === "POST")!).rules[2];
+    expect(pr.parameters).toMatchObject({ required_approving_review_count: 0, require_code_owner_review: false });
+    const prod = calls.find((c) => c.args[2] === "PUT" && c.args[5] === "repos/o/r/environments/production")!;
+    expect(body(prod).can_admins_bypass).toBeUndefined();
+  });
+
+  it("keeps a solo maintainer's explicit --approvals but warns", () => {
+    const { gh, calls } = fakeGh();
+    const steps = planSetup(gh, { ...options, reviewers: [], blockAdminBypass: false, solo: true, approvals: 2 });
+    expect(steps[4].title).toContain("pull requests with 2 approvals, no code owner review");
+    expect(steps[4].title).toContain("Warning: you're the only maintainer and can't approve your own pull requests, so you may be unable to merge");
+    expect(runSetup(steps, () => {})).toEqual({ done: 5 });
+    const pr = body(calls.find((c) => c.args[5] === "repos/o/r/rulesets" && c.args[2] === "POST")!).rules[2];
+    expect(pr.parameters).toMatchObject({ required_approving_review_count: 2, require_code_owner_review: false });
+  });
+});
+
+// A fake Flagsmith client: keys per environment, records what it creates.
+function fakeKeys(keys: Record<string, ServerKey[] | Error>) {
+  const created: string[] = [];
+  const client: KeyClient = {
+    listServerKeys: async (env) => {
+      const k = keys[env] ?? [];
+      if (k instanceof Error) throw k;
+      return k;
+    },
+    createServerKey: async (env, name) => {
+      created.push(`${env}:${name}`);
+      return `ser.new-${env}`;
+    },
+  };
+  return { client, created };
+}
+
+const envs = [
+  { name: "Development", api_key: "dev" },
+  { name: "Production", api_key: "prod" },
+];
+
+describe("--create-keys", () => {
+  it("reuses an existing flagops-ci key", async () => {
+    const { client, created } = fakeKeys({
+      dev: [{ name: "other", key: "ser.other" }, { name: "flagops-ci", key: "ser.dev", active: true }],
+      prod: [{ name: "flagops-ci", key: "ser.prod" }],
+    });
+    expect(await ensureServerKeys(client, envs, "flagops-ci")).toEqual({ keys: ["ser.dev", "ser.prod"], reused: 2, created: 0, notes: [] });
+    expect(created).toEqual([]);
+  });
+
+  it("creates a key when none exists", async () => {
+    const { client, created } = fakeKeys({ dev: [{ name: "flagops-ci", key: "ser.dev" }], prod: [{ name: "other", key: "ser.other" }] });
+    expect(await ensureServerKeys(client, envs, "flagops-ci")).toEqual({ keys: ["ser.dev", "ser.new-prod"], reused: 1, created: 1, notes: [] });
+    expect(created).toEqual(["prod:flagops-ci"]);
+  });
+
+  it("creates a key, and says why, when the list leaves out the value or can't be read", async () => {
+    const { client, created } = fakeKeys({ dev: [{ name: "flagops-ci" }], prod: new Error("404") });
+    const result = await ensureServerKeys(client, envs, "flagops-ci");
+    expect(result.keys).toEqual(["ser.new-dev", "ser.new-prod"]);
+    expect(result.created).toBe(2);
+    expect(result.notes[0]).toContain("not its value");
+    expect(result.notes[1]).toContain("Couldn't list the keys");
+    expect(created).toEqual(["dev:flagops-ci", "prod:flagops-ci"]);
+  });
+
+  it("skips inactive and expired keys", async () => {
+    const { client } = fakeKeys({
+      dev: [{ name: "flagops-ci", key: "ser.off", active: false }],
+      prod: [{ name: "flagops-ci", key: "ser.old", expires_at: "2020-01-01T00:00:00Z" }],
+    });
+    const result = await ensureServerKeys(client, envs, "flagops-ci", Date.parse("2026-01-01"));
+    expect(result).toMatchObject({ keys: ["ser.new-dev", "ser.new-prod"], reused: 0, created: 2 });
+  });
+});
+
+describe("FlagsmithClient.listServerKeys", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const json = (v: unknown) => new Response(JSON.stringify(v), { status: 200, headers: { "Content-Type": "application/json" } });
+
+  it("reads a plain list", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => json([{ name: "flagops-ci", key: "ser.a" }])));
+    expect(await new FlagsmithClient("https://f.example/api/v1", "x").listServerKeys("env")).toEqual([{ name: "flagops-ci", key: "ser.a" }]);
+  });
+
+  it("reads pages", async () => {
+    const fetch = vi.fn(async (url: string) =>
+      url.includes("page=2")
+        ? json({ next: null, results: [{ name: "b" }] })
+        : json({ next: "https://f.example/api/v1/environments/env/api-keys/?page=2", results: [{ name: "a" }] }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    expect(await new FlagsmithClient("https://f.example/api/v1", "x").listServerKeys("env")).toEqual([{ name: "a" }, { name: "b" }]);
+    expect(fetch.mock.calls[0][0]).toBe("https://f.example/api/v1/environments/env/api-keys/");
   });
 });
