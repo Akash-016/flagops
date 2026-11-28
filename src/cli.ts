@@ -26,6 +26,7 @@ import { findReferences } from "./references.js";
 import { findStaleFlags, formatStale, formatStaleMarkdown } from "./stale.js";
 import { adminSource, buildPlans, findStaleFlagFiles, keySource, listFlagFiles, removeStaleFlagFiles, staleFlagFileWarning, staleMismatch, readFlagFiles, type LiveSource } from "./state.js";
 import { applyPlans } from "./apply.js";
+import { productionRefusal } from "./guards.js";
 import { checklist, githubRepo, pickNonProduction, writeRepoFiles, writeWorkflows } from "./init.js";
 import { fileURLToPath } from "node:url";
 import { codeOwnerReview, codeownersOnlyMe, ensureServerKeys, findCodeowners, otherWriters, planSetup, realGh, reviewMode, runSetup } from "./setup.js";
@@ -465,12 +466,8 @@ program
     // A job without an approval step must never reach production, even one added later under a
     // new name ("Production EU").
     if (!opts.production) {
-      const prod = plans.filter((p) => isProduction(p.environment)).map((p) => p.environment);
-      if (prod.length > 0) {
-        throw new Error(
-          `${prod.join(", ")} looks like production, and this apply doesn't apply production (--no-production). Nothing changed. Leave it to the production job.`,
-        );
-      }
+      const decision = productionRefusal(plans);
+      if (!decision.ok) throw new Error(decision.message);
     }
     const missingEnvs = missingEnvironments(plans);
     if (missingEnvs.length > 0) {

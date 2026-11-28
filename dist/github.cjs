@@ -27158,7 +27158,7 @@ function nameProblem(name) {
   return void 0;
 }
 var flagFileSchema = external_exports.strictObject({
-  environment: external_exports.string().min(1),
+  environment: external_exports.string().min(1).refine((e) => !EDGE_SPACE.test(e), "Flagsmith trims leading and trailing spaces from environment names; remove them"),
   flags: external_exports.preprocess((v) => v === null ? {} : v, external_exports.record(external_exports.string(), flagSchema)).default({}).superRefine((flags, ctx) => {
     const seen = /* @__PURE__ */ new Map();
     for (const name of Object.keys(flags)) {

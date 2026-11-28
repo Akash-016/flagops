@@ -229,6 +229,56 @@ jobs:
           grep -A8 "  dark_mode:" flags/production.yaml | grep -q "segment: beta_testers"
           expect_exit 0 $cli drift
 
+          echo "--- --no-production: refuses when Production is in the run, and changes nothing anywhere"
+          cp -r flags flags-saved
+          sed -i '/max_cart_items:/{n;n;s/value: 25/value: 30/}' flags/production.yaml
+          sed -i '/max_cart_items:/{n;n;s/value: 50/value: 60/}' flags/development.yaml
+          grep -A2 max_cart_items: flags/production.yaml | grep -q "value: 30"
+          grep -A2 max_cart_items: flags/development.yaml | grep -q "value: 60"
+          expect_exit 1 sh -c "$cli apply --no-production --yes > refused.txt 2>&1"
+          cat refused.txt
+          grep -q "Production looks like production" refused.txt
+          $cli plan --no-code | tee plan.txt # both changes still waiting: nothing was applied
+          grep -q "max_cart_items.*25.*30" plan.txt
+          grep -q "max_cart_items.*50.*60" plan.txt
+          expect_exit 0 $cli apply --no-production --skip-env Production --yes
+          rm -rf flags && mv flags-saved flags
+          $cli apply --yes
+          expect_exit 0 $cli drift
+
+          echo "--- multivariate: pull writes the weights, a control value change keeps them, a weight change applies"
+          mv_id=$(curl -sf -X POST -H "$auth" -H "Content-Type: application/json" "$FLAGSMITH_API_URL/projects/$FLAGSMITH_PROJECT/features/" \
+            -d '{"name":"ci_checkout_button","initial_value":"blue","default_enabled":true,"multivariate_options":[{"type":"unicode","string_value":"green","default_percentage_allocation":30},{"type":"unicode","string_value":"red","default_percentage_allocation":20}]}' | jq -r .id)
+          weights() { # weights: Production's weights of ci_checkout_button, as "green=30 red=20"
+            local mv_state=$(curl -sf -H "$auth" "$FLAGSMITH_API_URL/environments/$env_key/featurestates/?feature=$mv_id" \
+              | jq '(.results? // .) | .[] | select(.identity==null and .feature_segment==null)')
+            local options=$(curl -sf -H "$auth" "$FLAGSMITH_API_URL/projects/$FLAGSMITH_PROJECT/features/$mv_id/")
+            jq -rn --argjson s "$mv_state" --argjson f "$options" \
+              '[$s.multivariate_feature_state_values[] | . as $v | ($f.multivariate_options[] | select(.id==$v.multivariate_feature_option) | .string_value) + "=" + ($v.percentage_allocation|tostring)] | sort | join(" ")'
+          }
+          mv_set() { # mv_set <js>: edit ci_checkout_button in production.yaml, with f the flag
+            node -e 'const fs=require("fs"),Y=require(process.env.GITHUB_WORKSPACE+"/node_modules/yaml");const p="flags/production.yaml",y=Y.parse(fs.readFileSync(p,"utf8"));const f=y.flags.ci_checkout_button;eval(process.argv[1]);fs.writeFileSync(p,Y.stringify(y))' "$1"
+          }
+          $cli pull
+          grep -A6 "  ci_checkout_button:" flags/production.yaml | tee mv.txt
+          grep -q "green: 30" mv.txt && grep -q "red: 20" mv.txt
+          $cli validate
+          $cli plan --no-code | tee plan.txt
+          grep -q "Nothing to apply" plan.txt
+          expect_exit 0 $cli drift
+          expect_exit 0 $readonly_cli drift
+          mv_set 'f.value="purple"'
+          $cli apply --yes
+          expect_exit 0 $cli drift
+          [ "$(weights)" = "green=30 red=20" ] || { echo "::error::weights changed with the control value: $(weights)"; exit 1; }
+          mv_set 'f.variants={green:50,red:10}'
+          $cli plan --no-code | tee plan.txt
+          grep -q "ci_checkout_button: variants" plan.txt
+          $cli apply --yes
+          [ "$(weights)" = "green=50 red=10" ] || { echo "::error::weights not applied: $(weights)"; exit 1; }
+          expect_exit 0 $cli drift
+          expect_exit 0 $readonly_cli drift
+
           echo "--- a dashboard change for the Action steps below to find and fix"
           curl -sf -X PATCH -H "$auth" -H "Content-Type: application/json" \
             -d '{"enabled": false}' "$FLAGSMITH_API_URL/environments/$env_key/featurestates/$state/" > /dev/null
@@ -292,6 +342,38 @@ jobs:
           grep -q "changed outside Git" "$RUNNER_TEMP/flagops-drift.md"
           grep -q "read-only keys" "$RUNNER_TEMP/flagops-plan.md"
           node dist/cli.cjs drift --dir "$CI_FLAGS_DIR"
+
+      # latest-only through the Action's own code (dist/action.cjs), against a local origin so the
+      # branch tip is known, whatever else is pushed to this repo meanwhile.
+      - name: "Action: latest-only refuses a re-run whose flag files are out of date"
+        run: |
+          w="$RUNNER_TEMP/latest"; rm -rf "$w"; mkdir -p "$w"
+          git init -q --bare -b main "$w/origin.git"
+          git clone -q "$w/origin.git" "$w/repo" 2> /dev/null
+          cd "$w/repo"
+          git config user.email ci@example.com && git config user.name ci
+          cp -r "$CI_FLAGS_DIR" flags
+          git add flags && git commit -qm flags && git push -q origin HEAD:main
+          old=$(git rev-parse HEAD)
+          run() { # run <sha>: the Action's apply, as for a push to main at <sha>
+            env GITHUB_ACTION_PATH="$GITHUB_WORKSPACE" GITHUB_WORKSPACE="$w/repo" GITHUB_REF=refs/heads/main GITHUB_SHA="$1" \
+              INPUT_COMMAND=apply INPUT_DIR=flags INPUT_PROJECT="$FLAGSMITH_PROJECT" INPUT_LATEST_ONLY=true \
+              node "$GITHUB_WORKSPACE/dist/action.cjs"
+          }
+          echo "--- the run is for the branch tip: goes ahead"
+          run "$old"
+          echo "--- a newer commit that doesn't touch the flag files: goes ahead"
+          echo notes > notes.txt && git add notes.txt && git commit -qm notes && git push -q origin HEAD:main
+          run "$old" | tee out.txt
+          grep -q "flag files are the same" out.txt
+          echo "--- a newer commit that changes the flag files: refused, and nothing applied"
+          sed -i '/max_cart_items:/{n;n;s/value: [0-9]*/value: 99/}' flags/production.yaml
+          git commit -qam "flag change" && git push -q origin HEAD:main
+          set +e; run "$old" > out.txt 2>&1; got=$?; set -e
+          cat out.txt
+          [ "$got" = 1 ] || { echo "::error::expected exit 1, got $got"; exit 1; }
+          grep -q "have changed since" out.txt
+          node "$GITHUB_WORKSPACE/dist/cli.cjs" drift --dir "$CI_FLAGS_DIR"
 
       - name: Check the plan comment on the pull request
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository

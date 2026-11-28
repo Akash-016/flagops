@@ -39,7 +39,8 @@ const apiKey = await call<{ key: string }>(
   user.key,
 );
 
-console.log(`::add-mask::${apiKey.key}`);
+// Hide the key in the GitHub Actions log. Anywhere else this line would only print the key.
+if (process.env.GITHUB_ACTIONS) console.log(`::add-mask::${apiKey.key}`);
 console.log(`Organisation ${org.id}, project ${project.id}, admin API key created.`);
 
 const envFile = process.env.GITHUB_ENV;

@@ -27151,7 +27151,7 @@ function nameProblem(name) {
   return void 0;
 }
 var flagFileSchema = external_exports.strictObject({
-  environment: external_exports.string().min(1),
+  environment: external_exports.string().min(1).refine((e) => !EDGE_SPACE.test(e), "Flagsmith trims leading and trailing spaces from environment names; remove them"),
   flags: external_exports.preprocess((v) => v === null ? {} : v, external_exports.record(external_exports.string(), flagSchema)).default({}).superRefine((flags, ctx) => {
     const seen = /* @__PURE__ */ new Map();
     for (const name of Object.keys(flags)) {
@@ -27199,6 +27199,30 @@ function driftFailedMarkdown(reason) {
     "",
     "Fix the cause and run the check again. This issue closes itself once Flagsmith and Git match."
   ].join("\n") + "\n";
+}
+
+// src/guards.ts
+function checkLatestOnly(ref, sha, dir, git) {
+  if (!ref.startsWith("refs/heads/") || !sha) return { ok: true };
+  const branch = ref.slice("refs/heads/".length);
+  const r = git(["ls-remote", "origin", ref]);
+  const tip = (r.stdout ?? "").split(/\s/)[0];
+  if (r.status !== 0 || !tip) {
+    return { ok: false, message: `Couldn't check ${branch} for newer flag files (is the repository checked out, and does the branch still exist?). Set latest-only: false to skip this check.` };
+  }
+  if (tip === sha) return { ok: true };
+  const fetched = git(["fetch", "--no-tags", "--depth=1", "origin", tip]);
+  const diff = fetched.status === 0 ? git(["diff", "--quiet", sha, "FETCH_HEAD", "--", dir]) : fetched;
+  if (diff.status === 1) {
+    return {
+      ok: false,
+      message: `This run is for ${sha.slice(0, 7)}, but the flag files on ${branch} have changed since (now ${tip.slice(0, 7)}). Re-running an old run would apply old flag files; the newer commit's run applies the current ones. To apply the current flag files again, use "Run workflow" on the apply workflow.`
+    };
+  }
+  if (diff.status !== 0) {
+    return { ok: false, message: `Couldn't compare the flag files with ${branch} (${(diff.stderr ?? "").trim().split("\n")[0]}). Set latest-only: false to skip this check.` };
+  }
+  return { ok: true, message: `${branch} has moved on to ${tip.slice(0, 7)}, but its flag files are the same as in ${sha.slice(0, 7)}, so this apply goes ahead.` };
 }
 
 // src/inputs.ts
@@ -27251,28 +27275,12 @@ if (!process.env.FLAGSMITH_API_URL?.trim()) {
 var latestOnly = flag("LATEST_ONLY", true);
 var allowProduction = flag("ALLOW_PRODUCTION", true);
 if (command === "apply" && latestOnly) {
-  const ref = process.env.GITHUB_REF ?? "";
-  const sha = process.env.GITHUB_SHA ?? "";
   const cwd = process.env.GITHUB_WORKSPACE ?? ".";
-  if (ref.startsWith("refs/heads/") && sha) {
-    const branch = ref.slice("refs/heads/".length);
-    const git = (...a) => (0, import_node_child_process.spawnSync)("git", a, { encoding: "utf8", cwd });
-    const r = git("ls-remote", "origin", ref);
-    const tip = (r.stdout ?? "").split(/\s/)[0];
-    if (r.status !== 0 || !tip) {
-      fail(`Couldn't check ${branch} for newer flag files (is the repository checked out?). Set latest-only: false to skip this check.`);
-    }
-    if (tip !== sha) {
-      const dir = import_node_path.default.relative(cwd, import_node_path.default.resolve(cwd, input2("DIR") || "flags")) || ".";
-      const fetched = git("fetch", "--no-tags", "--depth=1", "origin", tip);
-      const diff = fetched.status === 0 ? git("diff", "--quiet", sha, "FETCH_HEAD", "--", dir) : fetched;
-      if (diff.status === 1) {
-        fail(`This run is for ${sha.slice(0, 7)}, but the flag files on ${branch} have changed since (now ${tip.slice(0, 7)}). Re-running an old run would apply old flag files; the newer commit's run applies the current ones.`);
-      }
-      if (diff.status !== 0) fail(`Couldn't compare the flag files with ${branch} (${(diff.stderr ?? "").trim().split("\n")[0]}). Set latest-only: false to skip this check.`);
-      console.log(`${branch} has moved on to ${tip.slice(0, 7)}, but its flag files are the same as in ${sha.slice(0, 7)}, so this apply goes ahead.`);
-    }
-  }
+  const dir = import_node_path.default.relative(cwd, import_node_path.default.resolve(cwd, input2("DIR") || "flags")) || ".";
+  const git = (a) => (0, import_node_child_process.spawnSync)("git", a, { encoding: "utf8", cwd });
+  const decision = checkLatestOnly(process.env.GITHUB_REF ?? "", process.env.GITHUB_SHA ?? "", dir, git);
+  if (!decision.ok) fail(decision.message);
+  if (decision.message) console.log(decision.message);
 }
 var args = ["--dir", input2("DIR") || "flags"];
 if (input2("PROJECT")) args.push("--project", input2("PROJECT"));
