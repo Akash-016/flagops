@@ -42,7 +42,7 @@ inputs:
     required: false
     default: "true"
   skip-environments:
-    description: "Comma-separated environment names to leave out. The example production job uses it to apply every environment except the non-production ones, so a new environment waits for approval"
+    description: "Comma-separated environment names to leave out. The example production job uses it to apply every environment except the non-production ones, so a new environment waits for approval. In drift, it can also name a Flagsmith environment with no flag file, to leave it unmanaged"
     required: false
     default: ""
   environments:
