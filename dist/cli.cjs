@@ -30958,7 +30958,7 @@ function nameProblem(name) {
   return void 0;
 }
 var flagFileSchema = external_exports.strictObject({
-  environment: external_exports.string().min(1),
+  environment: external_exports.string().min(1).refine((e) => !EDGE_SPACE.test(e), "Flagsmith trims leading and trailing spaces from environment names; remove them"),
   flags: external_exports.preprocess((v) => v === null ? {} : v, external_exports.record(external_exports.string(), flagSchema)).default({}).superRefine((flags, ctx) => {
     const seen = /* @__PURE__ */ new Map();
     for (const name of Object.keys(flags)) {
@@ -32004,6 +32004,16 @@ function describeAction(c) {
   return `${c.kind === "create" ? "+" : "~"} ${safe(c.flag)}`;
 }
 
+// src/guards.ts
+function productionRefusal(plans) {
+  const prod = plans.filter((p) => isProduction(p.environment)).map((p) => p.environment);
+  if (prod.length === 0) return { ok: true };
+  return {
+    ok: false,
+    message: `${prod.join(", ")} looks like production, and this apply doesn't apply production (--no-production). Nothing changed. Leave it to the production job.`
+  };
+}
+
 // src/init.ts
 var import_promises3 = require("node:fs/promises");
 var import_node_path4 = __toESM(require("node:path"), 1);
@@ -32796,12 +32806,8 @@ program2.command("apply").description("Make Flagsmith match the YAML files (neve
   const project = await resolveProject(fs2, opts.project);
   const plans = await buildPlans(adminSource(fs2, project.id), opts.dir, opts.env, opts.skipEnv);
   if (!opts.production) {
-    const prod = plans.filter((p) => isProduction(p.environment)).map((p) => p.environment);
-    if (prod.length > 0) {
-      throw new Error(
-        `${prod.join(", ")} looks like production, and this apply doesn't apply production (--no-production). Nothing changed. Leave it to the production job.`
-      );
-    }
+    const decision = productionRefusal(plans);
+    if (!decision.ok) throw new Error(decision.message);
   }
   const missingEnvs = missingEnvironments(plans);
   if (missingEnvs.length > 0) {

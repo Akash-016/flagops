@@ -94,6 +94,16 @@ describe("parseFlagFile", () => {
     expect(long(2000)).not.toThrow();
   });
 
+  it("rejects an environment name with leading or trailing spaces, like a flag name", () => {
+    const env = (e: string) => () => parseFlagFile(`environment: ${JSON.stringify(e)}
+flags:
+`, "dev.yaml");
+    expect(env(" Production")).toThrow(/trims leading and trailing spaces from environment names/);
+    expect(env("Production	")).toThrow(/environment names/);
+    expect(env("Staging" + String.fromCharCode(0xa0))).toThrow(/environment names/);
+    expect(env("Production EU")).not.toThrow();
+  });
+
   it("rejects __proto__ and invisible characters in names, and accepts an empty flags list", () => {
     expect(() => parseFlagFile('environment: Dev\nflags:\n  __proto__:\n    enabled: true\n    value: null\n', "dev.yaml")).toThrow(/__proto__/);
     expect(named("dark" + String.fromCharCode(0x200b) + "mode")).toThrow(/invisible/);

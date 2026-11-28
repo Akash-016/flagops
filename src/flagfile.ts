@@ -124,7 +124,10 @@ export function nameProblem(name: string): string | undefined {
 }
 
 export const flagFileSchema = z.strictObject({
-  environment: z.string().min(1),
+  environment: z
+    .string()
+    .min(1)
+    .refine((e) => !EDGE_SPACE.test(e), "Flagsmith trims leading and trailing spaces from environment names; remove them"),
   flags: z
     .preprocess((v) => (v === null ? {} : v), z.record(z.string(), flagSchema))
     .default({})

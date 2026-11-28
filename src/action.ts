@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { driftFailedMarkdown, guardOutput, planFailedMarkdown } from "./diff.js";
+import { checkLatestOnly } from "./guards.js";
 import { parseSwitch } from "./inputs.js";
 
 const input = (name: string) => (process.env[`INPUT_${name}`] ?? "").trim();
@@ -62,28 +63,12 @@ if (!process.env.FLAGSMITH_API_URL?.trim()) {
 const latestOnly = flag("LATEST_ONLY", true);
 const allowProduction = flag("ALLOW_PRODUCTION", true);
 if (command === "apply" && latestOnly) {
-  const ref = process.env.GITHUB_REF ?? "";
-  const sha = process.env.GITHUB_SHA ?? "";
   const cwd = process.env.GITHUB_WORKSPACE ?? ".";
-  if (ref.startsWith("refs/heads/") && sha) {
-    const branch = ref.slice("refs/heads/".length);
-    const git = (...a: string[]) => spawnSync("git", a, { encoding: "utf8", cwd });
-    const r = git("ls-remote", "origin", ref);
-    const tip = (r.stdout ?? "").split(/\s/)[0];
-    if (r.status !== 0 || !tip) {
-      fail(`Couldn't check ${branch} for newer flag files (is the repository checked out?). Set latest-only: false to skip this check.`);
-    }
-    if (tip !== sha) {
-      const dir = path.relative(cwd, path.resolve(cwd, input("DIR") || "flags")) || ".";
-      const fetched = git("fetch", "--no-tags", "--depth=1", "origin", tip);
-      const diff = fetched.status === 0 ? git("diff", "--quiet", sha, "FETCH_HEAD", "--", dir) : fetched;
-      if (diff.status === 1) {
-        fail(`This run is for ${sha.slice(0, 7)}, but the flag files on ${branch} have changed since (now ${tip.slice(0, 7)}). Re-running an old run would apply old flag files; the newer commit's run applies the current ones.`);
-      }
-      if (diff.status !== 0) fail(`Couldn't compare the flag files with ${branch} (${(diff.stderr ?? "").trim().split("\n")[0]}). Set latest-only: false to skip this check.`);
-      console.log(`${branch} has moved on to ${tip.slice(0, 7)}, but its flag files are the same as in ${sha.slice(0, 7)}, so this apply goes ahead.`);
-    }
-  }
+  const dir = path.relative(cwd, path.resolve(cwd, input("DIR") || "flags")) || ".";
+  const git = (a: string[]) => spawnSync("git", a, { encoding: "utf8", cwd });
+  const decision = checkLatestOnly(process.env.GITHUB_REF ?? "", process.env.GITHUB_SHA ?? "", dir, git);
+  if (!decision.ok) fail(decision.message);
+  if (decision.message) console.log(decision.message);
 }
 
 const args = ["--dir", input("DIR") || "flags"];
