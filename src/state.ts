@@ -20,34 +20,52 @@ export async function readFlagFiles(dir: string): Promise<FlagFile[]> {
 
 export interface StaleFlagFile {
   name: string; // file name in the folder
-  environment: string; // the environment it names, which Flagsmith no longer has
+  environment: string; // the environment it names
 }
 
-// Flag files in dir whose environment Flagsmith doesn't have (renamed or deleted there), for
-// pull. Only regular .yaml/.yml files that parse as flag files count: symbolic links, folders and
-// anything else are never read or listed. keep: file names pull is about to write, which get
-// replaced anyway. A missing folder has no stale files.
-export async function findStaleFlagFiles(dir: string, environments: string[], keep: string[] = []): Promise<StaleFlagFile[]> {
+// The flag files in dir with the environment each names. Only regular .yaml/.yml files that
+// parse as flag files count: symbolic links, folders and anything else are never read or listed.
+// A missing folder has none.
+export async function listFlagFiles(dir: string): Promise<StaleFlagFile[]> {
   let names: string[];
   try {
     names = (await readdir(dir)).filter((n) => /\.ya?ml$/i.test(n)).sort();
   } catch {
     return [];
   }
-  const known = new Set(environments.map((e) => e.toLowerCase()));
-  const stale: StaleFlagFile[] = [];
+  const found: StaleFlagFile[] = [];
   for (const name of names) {
-    if (keep.includes(name)) continue;
     const full = path.join(dir, name);
     try {
       if (!(await lstat(full)).isFile()) continue;
       const file = parseFlagFile(await readFile(full, "utf8"), name);
-      if (!known.has(file.environment.toLowerCase())) stale.push({ name, environment: file.environment });
+      found.push({ name, environment: file.environment });
     } catch {
       // Not a flag file (or gone): not ours to touch.
     }
   }
-  return stale;
+  return found;
+}
+
+// Flag files in dir whose environment Flagsmith doesn't have (renamed or deleted there), for
+// pull. keep: file names pull is about to write, which get replaced anyway.
+export async function findStaleFlagFiles(dir: string, environments: string[], keep: string[] = []): Promise<StaleFlagFile[]> {
+  const known = new Set(environments.map((e) => e.toLowerCase()));
+  return (await listFlagFiles(dir)).filter((f) => !keep.includes(f.name) && !known.has(f.environment.toLowerCase()));
+}
+
+// Why pull must not treat the stale files as stale: Flagsmith lists no environments, or none of
+// the flag files matches this project. Both usually mean the wrong project (or an empty one), and
+// pruning would delete every flag file. Empty when the stale list looks like real renames.
+export function staleMismatch(project: string, environmentCount: number, stale: StaleFlagFile[], flagFileCount: number): string {
+  if (stale.length === 0) return "";
+  if (environmentCount === 0) {
+    return `Flagsmith lists no environments for project ${JSON.stringify(project)}, so none of the flag files match it. Check --project.`;
+  }
+  if (stale.length >= flagFileCount) {
+    return `None of the flag files match an environment of project ${JSON.stringify(project)} (it has a different set of environments). Check --project. If you renamed every environment, delete the old files by hand.`;
+  }
+  return "";
 }
 
 // pull --prune: deletes the stale files and says which.
@@ -207,7 +225,8 @@ export interface PlannedEnvironment extends EnvironmentPlan {
 // onlyEnvs: if given, only these environments (by name, any case) are planned.
 // skipEnvs: environments left out, e.g. Production for the job that applies everything else.
 // missingFiles: also report each environment the source lists that no flag file describes
-// (drift does this). Only when neither onlyEnvs nor skipEnvs restricts the run. With read-only
+// (drift does this). Not with onlyEnvs. skipEnvs may then also name a Flagsmith environment with
+// no flag file, which leaves it unmanaged on purpose; the others are still checked. With read-only
 // keys the source only lists the environments it has keys for, so only those are checked.
 export async function buildPlans(
   source: LiveSource,
@@ -227,8 +246,12 @@ export async function buildPlans(
   }
   if (skipEnvs && skipEnvs.length > 0) {
     const skip = skipEnvs.map((e) => e.toLowerCase());
-    const unknown = skip.filter((w) => !allFiles.some((f) => f.environment.toLowerCase() === w));
-    if (unknown.length > 0) throw new Error(`No flag file for environment(s) to skip: ${unknown.join(", ")}`);
+    const unknown = skip.filter(
+      (w) => !allFiles.some((f) => f.environment.toLowerCase() === w) && !(missingFiles && environments.some((e) => e.name.toLowerCase() === w)),
+    );
+    if (unknown.length > 0) {
+      throw new Error(`No flag file${missingFiles ? " or Flagsmith environment" : ""} for environment(s) to skip: ${unknown.join(", ")}`);
+    }
     files = files.filter((f) => !skip.includes(f.environment.toLowerCase()));
   }
 
@@ -271,10 +294,11 @@ export async function buildPlans(
     });
   }
 
-  const restricted = (onlyEnvs?.length ?? 0) > 0 || (skipEnvs?.length ?? 0) > 0;
-  if (missingFiles && !restricted) {
+  if (missingFiles && (onlyEnvs?.length ?? 0) === 0) {
+    const skip = (skipEnvs ?? []).map((e) => e.toLowerCase());
     for (const env of environments) {
       if (allFiles.some((f) => f.environment.toLowerCase() === env.name.toLowerCase())) continue;
+      if (skip.includes(env.name.toLowerCase())) continue;
       plans.push({ environment: env.name, changes: [{ kind: "nofile", flag: "" }], env, featureIds: new Map(), segmentOrder: new Map(), multivariate: new Set() });
     }
   }

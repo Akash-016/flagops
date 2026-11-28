@@ -24,13 +24,13 @@ import {
 } from "./diff.js";
 import { findReferences } from "./references.js";
 import { findStaleFlags, formatStale, formatStaleMarkdown } from "./stale.js";
-import { adminSource, buildPlans, findStaleFlagFiles, keySource, removeStaleFlagFiles, staleFlagFileWarning, readFlagFiles, type LiveSource } from "./state.js";
+import { adminSource, buildPlans, findStaleFlagFiles, keySource, listFlagFiles, removeStaleFlagFiles, staleFlagFileWarning, staleMismatch, readFlagFiles, type LiveSource } from "./state.js";
 import { applyPlans } from "./apply.js";
 import { checklist, githubRepo, pickNonProduction, writeRepoFiles, writeWorkflows } from "./init.js";
 import { fileURLToPath } from "node:url";
-import { codeOwnerReview, codeownersOnlyMe, ensureServerKeys, otherWriters, planSetup, realGh, reviewMode, runSetup } from "./setup.js";
+import { codeOwnerReview, codeownersOnlyMe, ensureServerKeys, findCodeowners, otherWriters, planSetup, realGh, reviewMode, runSetup } from "./setup.js";
 import { spawnSync } from "node:child_process";
-import { checkNonProduction, parseList } from "./validate.js";
+import { checkNonProduction, onceList, parseList } from "./validate.js";
 
 for (const method of ["log", "error"] as const) {
   const write = console[method];
@@ -71,6 +71,7 @@ program
   .option(
     "--non-production <names>",
     "comma-separated environments applied without approval; every other one waits for a reviewer (default: the non-production environments in the flag files, else Development, Staging)",
+    onceList,
   )
   .option("--force", "overwrite workflow files that already exist")
   .option("--branch <name>", "branch that apply runs on (default: the remote's default branch, else main)")
@@ -98,7 +99,7 @@ program
     for (const name of kept) console.log(`  kept  .github/workflows/${name} (already there; --force overwrites it)`);
     const remote = spawnSync("git", ["config", "--get", "remote.origin.url"], { encoding: "utf8" }).stdout ?? "";
     const repo = githubRepo(remote);
-    const files = await writeRepoFiles(".", repo?.split("/")[0], undefined, opts.reviewer ?? []);
+    const files = await writeRepoFiles(".", repo?.split("/")[0], undefined, (opts.reviewer ?? []).map((r) => r.replace(/^@/, "")));
     for (const file of files.written) console.log(`  wrote ${file}`);
     for (const note of files.notes) console.log(`\nNote: ${note}`);
     if (kept.length > 0) console.log("\nKept files weren't changed, so they may not match the list below. Run with --force to rewrite them.");
@@ -140,7 +141,8 @@ program
       console.log(`Note: ${apiUrl} is only reachable from this machine. GitHub's own runners need a public address, or use a self-hosted runner.`);
     }
 
-    const reviewers = opts.reviewer ?? [];
+    // "@bob" and "bob" are the same reviewer; strip "@" once so no lookup or note sees it.
+    const reviewers = (opts.reviewer ?? []).map((r) => r.replace(/^@/, ""));
     const me = realGh(["api", "user", "--jq", ".login"]).stdout.trim();
     if (!me) throw new Error("Couldn't read your GitHub login (gh api user). Check gh auth status and try again.");
     if (reviewers.length === 0) console.log("Note: no --reviewer given, so production won't wait for an approval.");
@@ -152,19 +154,22 @@ program
     const writers = otherWriters(realGh, repo, me);
     const mode = reviewMode(me, reviewers, givenApprovals, writers);
     for (const note of mode.notes) console.log(`Note: ${note}`);
-    const { solo, blockAdminBypass, approvals } = mode;
+    const { solo, blockAdminBypass, approvals, teammates } = mode;
     const steps = planSetup(realGh, { repo, apiUrl, adminKey, environmentKeys, reviewers, approvals, blockAdminBypass, solo });
     console.log(`\nPlan for ${repo}:`);
     for (const step of steps) console.log(`  - ${step.title}`);
-    // The local CODEOWNERS only matters when this folder is the repository being set up.
+    // The local CODEOWNERS only matters when this folder is the repository being set up. GitHub
+    // reads it from the top of the repository, not from the current folder.
     if (codeOwnerReview(mode) && githubRepo(remote)?.toLowerCase() === repo.toLowerCase()) {
-      const teammate = reviewers.find((r) => r.toLowerCase() !== me.toLowerCase()) ?? writers.others[0] ?? "teammate";
-      const codeowners = path.join(".github", "CODEOWNERS");
-      const text = existsSync(codeowners) ? readFileSync(codeowners, "utf8") : "";
-      if (codeownersOnlyMe(text, me)) {
+      const teammate = teammates[0] ?? writers.others[0] ?? "teammate";
+      const top = spawnSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).stdout?.trim() || ".";
+      const found = findCodeowners((rel) => existsSync(path.join(top, rel)));
+      const text = found ? readFileSync(path.join(top, found), "utf8") : "";
+      const onlyMe = codeownersOnlyMe(text, me);
+      if (found && onlyMe.length > 0) {
         console.log(
-          `\nWarning: .github/CODEOWNERS names only you (@${me}) for /.github/, and code owner review will be on, so nobody can approve ` +
-            `your workflow changes. Add a teammate to that line (for example /.github/ @${me} @${teammate.replace(/^@/, "")}) and commit it.`,
+          `\nWarning: ${found} names only you (@${me}) as code owner of ${onlyMe.join(", ")}, and code owner review will be on, so nobody else can approve changes to ${onlyMe.length === 1 ? "that path" : "those paths"}. ` +
+            `Add a teammate to the CODEOWNERS lines that own them (the last matching line wins; for example /.github/ @${me} @${teammate}) and commit it.`,
         );
       }
     }
@@ -186,7 +191,7 @@ program
     }
     console.log(
       `\nDone. Still to do by hand: check .github/CODEOWNERS (flagops init writes it; GitHub needs @user or @org/team)` +
-        (solo ? "" : `. List your reviewers there too (for example /.github/ @${me || "you"} @${reviewers.find((r) => r.toLowerCase() !== me.toLowerCase()) ?? "teammate"}), or nobody can approve your workflow changes`) +
+        (solo ? "" : `. List your reviewers there too (for example /.github/ @${me || "you"} @${teammates[0] ?? "teammate"}), or nobody can approve your workflow changes`) +
         (blockAdminBypass ? "" : ', turn off "Allow administrators to bypass" on the production environment once a teammate can approve') +
         ", then open a pull request that adds your flags folder.",
     );
@@ -265,6 +270,10 @@ program
     const envNames = environments.map((e) => e.name);
     const written = files.map((f) => path.basename(f.target));
     const stale = await findStaleFlagFiles(opts.dir, envNames, written);
+    // No environments, or not one flag file that matches: most likely the wrong project. Pruning
+    // would delete every flag file, so refuse before deleting or writing anything.
+    const mismatch = staleMismatch(project.name, environments.length, stale, (await listFlagFiles(opts.dir)).length);
+    if (opts.prune && mismatch) throw new Error(`Not pruning: ${mismatch} Nothing was deleted or written.`);
     // Delete before writing: on a case-insensitive disk "Staging.yaml" and "staging.yaml" are one file.
     if (opts.prune) for (const line of await removeStaleFlagFiles(opts.dir, stale)) console.log(line);
 
@@ -279,7 +288,9 @@ program
     for (const [name, reason] of noOverrides) {
       console.error(`  ${JSON.stringify(name)}: segment overrides left out (${reason}); the flag's own settings were written, and its overrides stay unmanaged until that is fixed.`);
     }
-    if (!opts.prune && stale.length > 0) {
+    if (!opts.prune && mismatch) {
+      console.error(`  ${mismatch} The flag files already in ${opts.dir} were left alone.`);
+    } else if (!opts.prune && stale.length > 0) {
       // Check again: writing may have replaced one of them (a name that differs only in case).
       const still = await findStaleFlagFiles(opts.dir, envNames, written);
       for (const line of staleFlagFileWarning(opts.dir, still)) console.error(line);
@@ -315,7 +326,7 @@ program
   .command("validate")
   .description("Check the flag files without connecting to Flagsmith (no API key needed)")
   .option("-d, --dir <dir>", "folder with the flag files", "flags")
-  .option("--non-production <names>", NON_PRODUCTION_HELP)
+  .option("--non-production <names>", NON_PRODUCTION_HELP, onceList)
   .action(async (opts: { dir: string; nonProduction?: string }) => {
     const files = await readFlagFiles(opts.dir);
     nonProductionList(opts.nonProduction, files);
@@ -345,7 +356,7 @@ program
   .option("-o, --out <file>", "also write the plan to this file")
   .option("--code <dir>", "folder to search for code that uses changed flags", ".")
   .option("--no-code", "don't search the code")
-  .option("--non-production <names>", NON_PRODUCTION_HELP)
+  .option("--non-production <names>", NON_PRODUCTION_HELP, onceList)
   .action(async (opts: PlanOptions) => {
     if (!["text", "markdown"].includes(opts.format)) throw new Error(`--format must be text or markdown`);
     // Checked against every flag file, before Flagsmith is asked anything.

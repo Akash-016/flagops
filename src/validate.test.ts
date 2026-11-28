@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { checkNonProduction, checkSameFlags, parseList, type NamedFlagFile } from "./validate.js";
+import { checkNonProduction, checkSameFlags, onceList, parseList, type NamedFlagFile } from "./validate.js";
 
 const named = (source: string, flags: string[]): NamedFlagFile => ({
   source,
@@ -47,7 +47,7 @@ describe("checkNonProduction", () => {
 
   it("names the missing ones and says both apply jobs would fail", () => {
     const problem = checkNonProduction(["Development", "Staging", "QA"], envs);
-    expect(problem).toContain("No flag file for non-production environment(s) Staging, QA");
+    expect(problem).toContain('No flag file for non-production environment(s) "Staging", "QA"');
     expect(problem).toContain("both apply jobs would fail after merge");
     expect(problem).not.toContain("\n"); // one line: the failed-plan comment shows the first line
   });
@@ -58,6 +58,10 @@ describe("checkNonProduction", () => {
     expect(problem).not.toContain("No flag file");
   });
 
+  it("quotes each missing name, so a comma inside one shows", () => {
+    expect(checkNonProduction(["QA, EU"], envs)).toContain('environment(s) "QA, EU":');
+  });
+
   it("refuses an empty list", () => {
     expect(checkNonProduction(parseList(" , "), envs)).toContain("empty");
   });
@@ -66,5 +70,14 @@ describe("checkNonProduction", () => {
 describe("parseList", () => {
   it("splits on commas only, so names may hold spaces", () => {
     expect(parseList(" Development, Production EU ,,")).toEqual(["Development", "Production EU"]);
+  });
+});
+
+describe("onceList", () => {
+  it("takes the first --non-production and refuses a second", () => {
+    expect(onceList("Development, Staging", undefined)).toBe("Development, Staging");
+    expect(() => onceList("QA", "Development")).toThrow("give --non-production once, as a comma-separated list");
+    // An empty first value still counts as given.
+    expect(() => onceList("QA", "")).toThrow("once");
   });
 });

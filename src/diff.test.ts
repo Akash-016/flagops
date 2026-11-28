@@ -392,3 +392,11 @@ describe("planFailedMarkdown", () => {
     expect(planFailedMarkdown(reason)).toContain(" end</pre>");
   });
 });
+
+describe("drift hint for a missing flag file", () => {
+  it("quotes an environment name that needs it in the --skip-env hint", () => {
+    const plans = [{ environment: "Production EU", changes: [{ kind: "nofile" as const, flag: "" as const }] }];
+    expect(formatDrift(plans)).toContain('leave it unmanaged with --skip-env "Production EU" (Action input skip-environments)');
+    expect(formatDriftMarkdown(plans)).toContain("<code>--skip-env &#34;Production EU&#34;</code>");
+  });
+});

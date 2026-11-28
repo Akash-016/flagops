@@ -93,16 +93,28 @@ function listPolicies(gh: Gh, repo: string, name: string): BranchPolicy[] {
 
 // Deployment branch policies other than the default branch, which the environment step removes
 // (an old "master" or "*" policy would let another branch deploy). Read at plan time so the plan
-// can name them. An environment that doesn't exist yet (or can't be read) has none to remove.
-export function stalePolicies(gh: Gh, repo: string, name: string, branch: string): BranchPolicy[] {
+// can name them. An environment that doesn't exist yet (404) has none to remove. Any other failure
+// is returned as `error`, so the plan can say the old policies weren't checked; none are removed.
+export function stalePolicies(gh: Gh, repo: string, name: string, branch: string): { stale: BranchPolicy[]; error?: string } {
+  const path = `repos/${repo}/environments/${name}/deployment-branch-policies?per_page=100`;
+  const r = gh(["api", "-X", "GET", "-H", "Accept: application/vnd.github+json", path]);
+  if (r.status !== 0) {
+    const output = r.stderr + r.stdout;
+    if (/HTTP 404/.test(output)) return { stale: [] };
+    return { stale: [], error: explain("", output) };
+  }
   try {
-    return listPolicies(gh, repo, name).filter((p) => !isBranchPolicy(p, branch));
+    const list = (r.stdout.trim() ? JSON.parse(r.stdout) : undefined) as { branch_policies?: BranchPolicy[] } | undefined;
+    const policies = Array.isArray(list?.branch_policies) ? list.branch_policies : [];
+    return { stale: policies.filter((p) => !isBranchPolicy(p, branch)) };
   } catch {
-    return [];
+    return { stale: [], error: "GitHub's answer wasn't JSON" };
   }
 }
 
-function policyTitle(stale: BranchPolicy[]): string {
+function policyTitle(found: { stale: BranchPolicy[]; error?: string }): string {
+  if (found.error) return `; couldn't check for old deployment branch policies (${found.error}), so none are removed`;
+  const stale = found.stale;
   if (stale.length === 0) return "";
   const names = stale.map((p) => `"${p.name}"${p.type === "tag" ? " (tag)" : ""}`).join(", ");
   return `, remove old deployment branch polic${stale.length === 1 ? "y" : "ies"} ${names}`;
@@ -208,7 +220,7 @@ export function planSetup(gh: Gh, o: SetupOptions): Step[] {
     {
       title: `Environment "non-production": deployments from ${branch} only, secret FLAGSMITH_ADMIN_KEY` + policyTitle(staleNonProd),
       run: () => {
-        environment(gh, o.repo, "non-production", branch, [], undefined, staleNonProd);
+        environment(gh, o.repo, "non-production", branch, [], undefined, staleNonProd.stale);
         run(gh, ["secret", "set", "FLAGSMITH_ADMIN_KEY", "--env", "non-production", "--repo", o.repo], o.adminKey);
       },
     },
@@ -219,7 +231,7 @@ export function planSetup(gh: Gh, o: SetupOptions): Step[] {
         (o.blockAdminBypass ? ", no admin bypass" : "") +
         policyTitle(staleProd),
       run: () => {
-        environment(gh, o.repo, "production", branch, reviewerIds(), o.blockAdminBypass, staleProd);
+        environment(gh, o.repo, "production", branch, reviewerIds(), o.blockAdminBypass, staleProd.stale);
         run(gh, ["secret", "set", "FLAGSMITH_ADMIN_KEY", "--env", "production", "--repo", o.repo], o.adminKey);
       },
     },
@@ -236,8 +248,16 @@ export function planSetup(gh: Gh, o: SetupOptions): Step[] {
 
 // Other people who can push to the repository (write, maintain or admin), read from its
 // collaborators. `error` says why the list couldn't be read (usually: only admins may read it).
-// Reads the first 100; any other writer among them is enough to call it a team.
-export function otherWriters(gh: Gh, repo: string, me: string): { others: string[]; error?: string } {
+// Reads the first 100; any other writer among them is enough to call it a team. `writers` holds
+// every login that can write (me included, lower case), and is left out when the list may be
+// cut short at 100, since then a missing login proves nothing.
+export interface Writers {
+  others: string[];
+  writers?: Set<string>;
+  error?: string;
+}
+
+export function otherWriters(gh: Gh, repo: string, me: string): Writers {
   let list: unknown;
   try {
     list = api(gh, "GET", `repos/${repo}/collaborators?affiliation=all&per_page=100`);
@@ -246,13 +266,16 @@ export function otherWriters(gh: Gh, repo: string, me: string): { others: string
   }
   if (!Array.isArray(list)) return { others: [], error: "GitHub didn't return a list of collaborators" };
   const others: string[] = [];
+  const writers = new Set<string>();
   for (const c of list as { login?: unknown; permissions?: Record<string, unknown>; role_name?: unknown }[]) {
-    if (!c || typeof c.login !== "string" || c.login.toLowerCase() === me.toLowerCase()) continue;
+    if (!c || typeof c.login !== "string") continue;
     const p = c.permissions ?? {};
     const role = typeof c.role_name === "string" ? c.role_name.toLowerCase() : "";
-    if (p.push === true || p.maintain === true || p.admin === true || ["write", "maintain", "admin"].includes(role)) others.push(c.login);
+    if (!(p.push === true || p.maintain === true || p.admin === true || ["write", "maintain", "admin"].includes(role))) continue;
+    writers.add(c.login.toLowerCase());
+    if (c.login.toLowerCase() !== me.toLowerCase()) others.push(c.login);
   }
-  return { others };
+  return list.length >= 100 ? { others } : { others, writers };
 }
 
 export interface ReviewMode {
@@ -260,14 +283,26 @@ export interface ReviewMode {
   blockAdminBypass: boolean; // a production reviewer other than me exists
   approvals: number;
   notes: string[];
+  teammates: string[]; // --reviewer logins other than me whose approval GitHub counts
 }
 
 // Team or solo. Solo only when no --reviewer names someone else and nobody else can write to the
 // repository. If the collaborators couldn't be read, assume a team: that is the safe side.
 // Admin bypass on production stays tied to --reviewer, or the owner could be locked out of it.
-export function reviewMode(me: string, reviewers: string[], givenApprovals: number | undefined, writers: { others: string[]; error?: string }): ReviewMode {
+// A reviewer without write access doesn't count: GitHub ignores their approval, so counting them
+// would ask a solo owner for an approval nobody can give. Only judged when the list was read.
+export function reviewMode(me: string, reviewers: string[], givenApprovals: number | undefined, writers: Writers): ReviewMode {
   const notes: string[] = [];
-  const blockAdminBypass = reviewers.some((r) => r.replace(/^@/, "").toLowerCase() !== me.toLowerCase());
+  const named = [...new Set(reviewers.map((r) => r.replace(/^@/, "")))].filter((r) => r.toLowerCase() !== me.toLowerCase());
+  const canJudge = !writers.error && writers.writers !== undefined;
+  const noAccess = canJudge ? named.filter((r) => !writers.writers!.has(r.toLowerCase())) : [];
+  const teammates = named.filter((r) => !noAccess.includes(r));
+  for (const r of noAccess) {
+    notes.push(
+      `${r} has no write access, so GitHub won't count their approval and won't accept them as a required reviewer: add them as a collaborator with write access first.`,
+    );
+  }
+  const blockAdminBypass = teammates.length > 0;
   const solo = !blockAdminBypass && !writers.error && writers.others.length === 0;
   const approvals = givenApprovals ?? (solo ? 0 : 1);
   const review = `${approvals} approval${approvals === 1 ? "" : "s"}${approvals > 0 ? " and code owner review" : ""}`;
@@ -277,23 +312,77 @@ export function reviewMode(me: string, reviewers: string[], givenApprovals: numb
     notes.push(`Others can write to this repository (${writers.others.join(", ")}), so it is set up as a team repository: pull requests need ${review}.`);
   }
   if (!solo && approvals === 0) notes.push("--approvals 0: pull requests to the default branch won't need anyone's review, although others can write here.");
-  return { solo, blockAdminBypass, approvals, notes };
+  return { solo, blockAdminBypass, approvals, notes, teammates };
 }
 
-// True when .github/CODEOWNERS gives the .github/ folder only to `me`. With code owner review on,
-// nobody could then approve a pull request that changes workflows (GitHub blocks self-approval).
-export function codeownersOnlyMe(text: string, me: string): boolean {
-  const owners: string[] = [];
-  let found = false;
+// The paths whose owners matter for the warning below: the apply workflow (it holds the
+// production gate), CODEOWNERS itself, and any other file (a flag file, say), for "* @me".
+export const CODEOWNERS_PATHS = [".github/workflows/flagops-apply.yml", ".github/CODEOWNERS", "flags/x.yaml"];
+
+// Where GitHub looks for CODEOWNERS, in order; it uses the first it finds. Relative to the top
+// of the repository.
+export const CODEOWNERS_PLACES = [".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"];
+
+export function findCodeowners(exists: (relative: string) => boolean): string | undefined {
+  return CODEOWNERS_PLACES.find(exists);
+}
+
+const escapeRegExp = (s: string) => s.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+
+// One CODEOWNERS pattern as a regular expression over a path from the repository root, with
+// gitignore-style rules: a leading "/" or a "/" inside anchors it at the root, otherwise it
+// matches at any depth; "*" stays within one folder, "**" crosses folders; a trailing "/" means
+// everything in that folder; a pattern also matches everything under a folder it names, except
+// one ending in "/*", which GitHub limits to the folder's own files.
+export function codeownersPattern(pattern: string): RegExp {
+  let p = pattern;
+  const anchored = p.startsWith("/") || p.slice(0, -1).includes("/");
+  if (p.startsWith("/")) p = p.slice(1);
+  const folder = p.endsWith("/");
+  if (folder) p = p.slice(0, -1);
+  let re = "";
+  for (let i = 0; i < p.length; ) {
+    if (p.startsWith("**/", i)) {
+      re += "(?:.*/)?";
+      i += 3;
+    } else if (p.startsWith("**", i)) {
+      re += ".*";
+      i += 2;
+    } else if (p[i] === "*") {
+      re += "[^/]*";
+      i += 1;
+    } else if (p[i] === "?") {
+      re += "[^/]";
+      i += 1;
+    } else {
+      re += escapeRegExp(p[i]);
+      i += 1;
+    }
+  }
+  const tail = folder ? "/.*" : pattern.endsWith("/*") ? "" : "(?:/.*)?";
+  return new RegExp(`^${anchored ? "" : "(?:.*/)?"}${re}${tail}$`);
+}
+
+// The owners GitHub gives a file: the last matching line wins, and a matching line with no owners
+// leaves the file unowned (empty list). Owners come back lower case, without "@".
+export function codeownersFor(text: string, file: string): string[] {
+  let owners: string[] = [];
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.replace(/(^|\s)#.*$/, "").trim();
     if (!line) continue;
     const [pattern, ...rest] = line.split(/\s+/);
-    if (!/^\/?\.github(\/|$)/.test(pattern) || rest.length === 0) continue;
-    found = true;
-    owners.push(...rest.map((o) => o.replace(/^@/, "").toLowerCase()));
+    if (codeownersPattern(pattern).test(file)) owners = rest.map((o) => o.replace(/^@/, "").toLowerCase());
   }
-  return found && owners.every((o) => o === me.toLowerCase());
+  return owners;
+}
+
+// The paths (of `paths`) whose only code owner is `me`. With code owner review on, nobody
+// could approve a pull request that changes them (GitHub blocks self-approval).
+export function codeownersOnlyMe(text: string, me: string, paths: string[] = CODEOWNERS_PATHS): string[] {
+  return paths.filter((file) => {
+    const owners = codeownersFor(text, file);
+    return owners.length > 0 && owners.every((o) => o === me.toLowerCase());
+  });
 }
 
 // Runs the steps in order and stops at the first failure. Steps are safe to repeat.

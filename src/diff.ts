@@ -266,7 +266,7 @@ function describe(change: Change): string {
     case "environment":
       return `  ! no such environment in Flagsmith (renamed or deleted?); it has: ${change.known.map(safe).join(", ")}`;
     case "nofile":
-      return `  ! no flag file for this environment (run flagops pull)`;
+      return `  ! no flag file for this environment (run flagops pull, or leave it unmanaged with --skip-env, Action input skip-environments)`;
     case "segment":
       return `  ! ${flag} [segment ${safe(change.segment)}]: ${change.found === 0 ? "no such segment in Flagsmith" : `${change.found} segments have this name`} (apply leaves this flag's overrides alone)`;
     case "order":
@@ -342,7 +342,7 @@ function planRow(c: Change): string {
     case "environment":
       return `| ! | (environment) | no such environment in Flagsmith | apply stops until the file or Flagsmith is fixed |`;
     case "nofile":
-      return `| ! | (environment) | no flag file | run flagops pull to add one |`;
+      return `| ! | (environment) | no flag file | run flagops pull to add one, or leave it unmanaged with <code>--skip-env</code> (Action input <code>skip-environments</code>) |`;
     case "segment":
       return `| ! | ${code(c.flag)} for segment ${code(c.segment)} | ${c.found === 0 ? "no such segment in Flagsmith" : `${c.found} segments with this name`} | apply leaves this flag's overrides alone until fixed |`;
   }
@@ -393,7 +393,8 @@ export function countDrift(plans: EnvironmentPlan[]): number {
   return plans.reduce((n, p) => n + p.changes.length, 0);
 }
 
-function describeDrift(c: Change): { git: string; live: string; what: string } {
+// environment: the plan's environment, named in the hint for a missing flag file.
+function describeDrift(c: Change, environment = ""): { git: string; live: string; what: string } {
   switch (c.kind) {
     case "update":
       return { git: both(c.after), live: both(c.before), what: "changed outside Git" };
@@ -418,7 +419,13 @@ function describeDrift(c: Change): { git: string; live: string; what: string } {
     case "environment":
       return { git: "this environment", live: `no such environment (Flagsmith has ${c.known.map(code).join(", ")})`, what: "environment renamed or deleted outside Git" };
     case "nofile":
-      return { git: "no flag file", live: "this environment", what: "environment added or renamed outside Git; run flagops pull" };
+      return {
+        git: "no flag file",
+        live: "this environment",
+        what:
+          `environment added or renamed outside Git; run flagops pull, or leave it unmanaged with ${code(`--skip-env ${!environment ? "<name>" : /^[\w.-]+$/.test(environment) ? environment : JSON.stringify(environment)}`)} ` +
+          `(Action input ${code("skip-environments")})`,
+      };
     case "segment":
       return c.found === 0
         ? { git: `override for segment ${code(c.segment)}`, live: "no such segment", what: "segment renamed or deleted outside Git" }
@@ -477,7 +484,7 @@ export function formatDriftMarkdown(plans: EnvironmentPlan[]): string {
   for (const p of productionFirst(drifted)) {
     lines.push("", `### ${code(p.environment)}`, "", "| Flag | In Git | Live in Flagsmith | |", "|---|---|---|---|");
     for (const c of p.changes) {
-      const d = describeDrift(c);
+      const d = describeDrift(c, p.environment);
       lines.push(`| ${c.flag === "" ? "(environment)" : code(c.flag)} | ${d.git} | **${d.live}** | ${d.what} |`);
     }
   }
@@ -500,9 +507,9 @@ export function formatDrift(plans: EnvironmentPlan[]): string {
     if (p.changes.length === 0) continue;
     lines.push(`${safe(p.environment)}:`);
     for (const c of p.changes) {
-      const d = describeDrift(c);
+      const d = describeDrift(c, p.environment);
       // A missing environment has no flag name.
-      lines.push(`  ${c.flag === "" ? "(environment)" : safe(c.flag)}: Git says ${plain(d.git)}, Flagsmith has ${plain(d.live)} (${d.what})`);
+      lines.push(`  ${c.flag === "" ? "(environment)" : safe(c.flag)}: Git says ${plain(d.git)}, Flagsmith has ${plain(d.live)} (${plain(d.what)})`);
     }
   }
   lines.push("", `Drift found in ${total} place${total === 1 ? "" : "s"}.`);

@@ -2,7 +2,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { FlagsmithClient, type ServerKey } from "./flagsmith.js";
 import {
   codeOwnerReview,
+  codeownersFor,
   codeownersOnlyMe,
+  codeownersPattern,
+  findCodeowners,
+  stalePolicies,
   ensureServerKeys,
   otherWriters,
   planSetup,
@@ -250,9 +254,14 @@ describe("team or solo", () => {
 
   it("finds other people with write access or more, but not me or readers", () => {
     const { gh, calls } = fakeGh({ collaborators });
-    expect(otherWriters(gh, "o/r", "me")).toEqual({ others: ["writer", "keeper"] });
+    expect(otherWriters(gh, "o/r", "me")).toEqual({ others: ["writer", "keeper"], writers: new Set(["me", "writer", "keeper"]) });
     expect(calls[0].args[5]).toBe("repos/o/r/collaborators?affiliation=all&per_page=100");
-    expect(otherWriters(fakeGh({ collaborators: [collaborators[0], collaborators[1]] }).gh, "o/r", "me")).toEqual({ others: [] });
+    expect(otherWriters(fakeGh({ collaborators: [collaborators[0], collaborators[1]] }).gh, "o/r", "me")).toEqual({ others: [], writers: new Set(["me"]) });
+  });
+
+  it("leaves out the writer set when the list may be cut short at 100", () => {
+    const many = Array.from({ length: 100 }, (_, i) => ({ login: `u${i}`, permissions: { pull: true } }));
+    expect(otherWriters(fakeGh({ collaborators: many }).gh, "o/r", "me")).toEqual({ others: [] });
   });
 
   it("reports why the collaborators couldn't be read", () => {
@@ -285,29 +294,125 @@ describe("team or solo", () => {
 
   it("solo repository: 0 approvals, no code owner review, bypass on", () => {
     const mode = reviewMode("me", ["ME"], undefined, { others: [] });
-    expect(mode).toEqual({ solo: true, blockAdminBypass: false, approvals: 0, notes: [] });
+    expect(mode).toEqual({ solo: true, blockAdminBypass: false, approvals: 0, notes: [], teammates: [] });
     expect(codeOwnerReview(mode)).toBe(false);
   });
 
   it("a teammate reviewer means team and no admin bypass, without extra notes", () => {
-    expect(reviewMode("me", ["@teammate"], undefined, { others: [] })).toEqual({ solo: false, blockAdminBypass: true, approvals: 1, notes: [] });
+    expect(reviewMode("me", ["@teammate"], undefined, { others: [] })).toEqual({ solo: false, blockAdminBypass: true, approvals: 1, notes: [], teammates: ["teammate"] });
     expect(reviewMode("me", ["teammate"], 3, { others: [], error: "403" })).toMatchObject({ solo: false, approvals: 3, notes: [] });
+    expect(reviewMode("me", ["teammate"], undefined, { others: ["teammate"], writers: new Set(["me", "teammate"]) })).toMatchObject({ solo: false, blockAdminBypass: true, notes: [] });
+  });
+
+  it("doesn't count a reviewer without write access, so a solo owner isn't locked out", () => {
+    const mode = reviewMode("me", ["bob"], undefined, { others: [], writers: new Set(["me"]) });
+    expect(mode).toMatchObject({ solo: true, blockAdminBypass: false, approvals: 0, teammates: [] });
+    expect(codeOwnerReview(mode)).toBe(false);
+    expect(mode.notes).toEqual([
+      "bob has no write access, so GitHub won't count their approval and won't accept them as a required reviewer: add them as a collaborator with write access first.",
+    ]);
+    // One with access still counts; the other is named in a note.
+    const mixed = reviewMode("me", ["Bob", "carol", "me"], undefined, { others: ["Carol"], writers: new Set(["me", "carol"]) });
+    expect(mixed).toMatchObject({ solo: false, blockAdminBypass: true, approvals: 1, teammates: ["carol"] });
+    expect(mixed.notes).toHaveLength(1);
+    expect(mixed.notes[0]).toMatch(/^Bob has no write access/);
+  });
+
+  it("keeps counting a reviewer when the collaborators couldn't be read, or the list was cut short", () => {
+    expect(reviewMode("me", ["bob"], undefined, { others: [], error: "403" })).toMatchObject({ blockAdminBypass: true, teammates: ["bob"], notes: [] });
+    expect(reviewMode("me", ["bob"], undefined, { others: [] })).toMatchObject({ solo: false, blockAdminBypass: true, teammates: ["bob"] });
   });
 });
 
 describe("codeownersOnlyMe", () => {
-  it("is true when only I own /.github/", () => {
-    expect(codeownersOnlyMe("# Changes to workflows need review from:\n/.github/ @Me\n", "me")).toBe(true);
-    expect(codeownersOnlyMe("/.github/ @me\r\n.github/workflows/ me # inline comment\r\n", "ME")).toBe(true);
+  it("names the paths only I own", () => {
+    expect(codeownersOnlyMe("# Changes to workflows need review from:\n/.github/ @Me\n", "me")).toEqual([".github/workflows/flagops-apply.yml", ".github/CODEOWNERS"]);
+    expect(codeownersOnlyMe("/.github/ @me\r\n.github/workflows/ me # inline comment\r\n", "ME")).toEqual([".github/workflows/flagops-apply.yml", ".github/CODEOWNERS"]);
   });
 
-  it("is false when a teammate is listed, or no line covers .github", () => {
-    expect(codeownersOnlyMe("/.github/ @me @teammate\n", "me")).toBe(false);
-    expect(codeownersOnlyMe("/.github/ @me\n/.github/workflows/ @org/team\n", "me")).toBe(false);
-    expect(codeownersOnlyMe("* @me\n/src/ @me\n", "me")).toBe(false);
-    expect(codeownersOnlyMe("# /.github/ @org/<your-team>\n", "me")).toBe(false);
-    expect(codeownersOnlyMe("", "me")).toBe(false);
-    expect(codeownersOnlyMe("/.githubx/ @me\n", "me")).toBe(false);
+  it("warns for * @me: nobody else can approve any file", () => {
+    expect(codeownersOnlyMe("* @me\n", "me")).toEqual([".github/workflows/flagops-apply.yml", ".github/CODEOWNERS", "flags/x.yaml"]);
+    expect(codeownersOnlyMe("* @me\n/src/ @me\n", "me")).toHaveLength(3);
+  });
+
+  it("uses the last matching line", () => {
+    // The later workflows line takes the teammate off the workflow file.
+    expect(codeownersOnlyMe("/.github/ @me @bob\n/.github/workflows/ @me\n", "me")).toEqual([".github/workflows/flagops-apply.yml"]);
+    // A later line with no owners leaves .github unowned: no "only me" warning there.
+    expect(codeownersOnlyMe("/.github/ @me\n/.github/\n", "me")).toEqual([]);
+    // A teammate on a later line fixes an earlier "only me".
+    expect(codeownersOnlyMe("* @me\n* @me @bob\n", "me")).toEqual([]);
+    expect(codeownersOnlyMe("/.github/ @me\n/.github/workflows/ @org/team\n", "me")).toEqual([".github/CODEOWNERS"]);
+  });
+
+  it("is empty when a teammate is listed, or no line covers the paths", () => {
+    expect(codeownersOnlyMe("/.github/ @me @teammate\n", "me")).toEqual([]);
+    expect(codeownersOnlyMe("# /.github/ @org/<your-team>\n", "me")).toEqual([]);
+    expect(codeownersOnlyMe("", "me")).toEqual([]);
+    expect(codeownersOnlyMe("/.githubx/ @me\n", "me")).toEqual([]);
+    expect(codeownersOnlyMe("/src/ @me\n*.md @me\n", "me")).toEqual([]);
+  });
+});
+
+describe("codeowners patterns", () => {
+  const m = (pattern: string, file: string) => codeownersPattern(pattern).test(file);
+  it("matches the common forms", () => {
+    expect(m("*", "a/b/c.txt")).toBe(true);
+    expect(m("/.github/", ".github/workflows/x.yml")).toBe(true);
+    expect(m("/.github/", "sub/.github/x.yml")).toBe(false);
+    expect(m(".github/", "sub/.github/x.yml")).toBe(true);
+    expect(m("/.github/**", ".github/workflows/x.yml")).toBe(true);
+    expect(m("*.yml", ".github/workflows/x.yml")).toBe(true);
+    expect(m("*.yml", "flags/x.yaml")).toBe(false);
+    expect(m("/.github/CODEOWNERS", ".github/CODEOWNERS")).toBe(true);
+    expect(m(".github/CODEOWNERS", ".github/CODEOWNERS")).toBe(true);
+    expect(m("CODEOWNERS", ".github/CODEOWNERS")).toBe(true);
+    expect(m("/.github/workflows", ".github/workflows/x.yml")).toBe(true);
+    expect(m("/.github/*", ".github/CODEOWNERS")).toBe(true);
+    expect(m("/.github/*", ".github/workflows/x.yml")).toBe(false);
+    expect(m("**/workflows/", ".github/workflows/x.yml")).toBe(true);
+    expect(m(".git", ".github/x")).toBe(false);
+  });
+
+  it("reads owners, with an empty list for a line with no owners", () => {
+    expect(codeownersFor("* @A @org/Team\n", "x")).toEqual(["a", "org/team"]);
+    expect(codeownersFor("* @a\n/x\n", "x")).toEqual([]);
+    expect(codeownersFor("/y @a\n", "x")).toEqual([]);
+  });
+});
+
+describe("findCodeowners", () => {
+  it("looks where GitHub does, in GitHub's order", () => {
+    expect(findCodeowners((p) => ["CODEOWNERS", "docs/CODEOWNERS", ".github/CODEOWNERS"].includes(p))).toBe(".github/CODEOWNERS");
+    expect(findCodeowners((p) => ["docs/CODEOWNERS", "CODEOWNERS"].includes(p))).toBe("CODEOWNERS");
+    expect(findCodeowners((p) => p === "docs/CODEOWNERS")).toBe("docs/CODEOWNERS");
+    expect(findCodeowners(() => false)).toBeUndefined();
+  });
+});
+
+describe("stalePolicies", () => {
+  it("has none for a new environment (404), and says when it couldn't check", () => {
+    const notFound: Gh = () => ({ status: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" });
+    expect(stalePolicies(notFound, "o/r", "production", "main")).toEqual({ stale: [] });
+    const denied: Gh = () => ({ status: 1, stdout: "", stderr: "gh: Resource not accessible by integration (HTTP 403)" });
+    const r = stalePolicies(denied, "o/r", "production", "main");
+    expect(r.stale).toEqual([]);
+    expect(r.error).toContain("admin rights");
+    const garbled: Gh = () => ({ status: 0, stdout: "<html>", stderr: "" });
+    expect(stalePolicies(garbled, "o/r", "production", "main").error).toContain("wasn't JSON");
+  });
+
+  it("puts the failure in the plan step and removes nothing", () => {
+    const base = fakeGh({ policies: ["main", "master"] });
+    const gh: Gh = (args, input) =>
+      args[2] === "GET" && args[5]?.includes("environments/production/deployment-branch-policies") && !base.calls.some((c) => c.args[2] === "PUT")
+        ? { status: 1, stdout: "", stderr: "gh: Server Error (HTTP 500)" }
+        : base.gh(args, input);
+    const steps = planSetup(gh, options);
+    expect(steps[3].title).toContain("; couldn't check for old deployment branch policies (gh: Server Error (HTTP 500)), so none are removed");
+    expect(steps[2].title).toContain(`remove old deployment branch policy "master"`);
+    runSetup(steps, () => {});
+    expect(base.calls.filter((c) => c.args[2] === "DELETE").map((c) => c.args[5])).toEqual(["repos/o/r/environments/non-production/deployment-branch-policies/2"]);
   });
 });
 

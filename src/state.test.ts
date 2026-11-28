@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { mkdir, mkdtemp, readdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildPlans, findStaleFlagFiles, liveFromDocument, removeStaleFlagFiles, staleFlagFileWarning, type LiveSource } from "./state.js";
+import { buildPlans, findStaleFlagFiles, listFlagFiles, liveFromDocument, removeStaleFlagFiles, staleFlagFileWarning, staleMismatch, type LiveSource } from "./state.js";
 import type { EnvironmentDocument, FlagsmithClient } from "./flagsmith.js";
 import { archiveConflicts, countActions, countDrift, formatDrift, formatDriftMarkdown, segmentProblems } from "./diff.js";
 import { applyPlans } from "./apply.js";
@@ -198,9 +198,10 @@ describe("missing flag files in drift", () => {
     expect(countDrift(plans)).toBe(1);
     expect(countActions(plans)).toBe(0);
     expect(formatDrift(plans).split("\n")).toContain(
-      "  (environment): Git says no flag file, Flagsmith has this environment (environment added or renamed outside Git; run flagops pull)",
+      "  (environment): Git says no flag file, Flagsmith has this environment (environment added or renamed outside Git; run flagops pull, or leave it unmanaged with --skip-env Stage (Action input skip-environments))",
     );
     expect(formatDriftMarkdown(plans)).toContain("| (environment) | no flag file | **this environment** |");
+    expect(formatDriftMarkdown(plans)).toContain("<code>--skip-env Stage</code> (Action input <code>skip-environments</code>)");
   });
 
   it("reports the old file and the new environment after a rename", async () => {
@@ -213,12 +214,32 @@ describe("missing flag files in drift", () => {
     ]);
   });
 
-  it("doesn't check when the run is restricted, or for plan and apply", async () => {
+  it("doesn't check with --env, or for plan and apply", async () => {
     const dir = await dirWith(["Production", "QA"]);
     const s = source(["Production", "QA", "Stage"]);
     expect((await buildPlans(s, dir, ["Production"], undefined, true)).map((p) => p.environment)).toEqual(["Production"]);
-    expect((await buildPlans(s, dir, undefined, ["QA"], true)).map((p) => p.environment)).toEqual(["Production"]);
     expect((await buildPlans(s, dir)).map((p) => p.environment)).toEqual(["QA", "Production"]);
+  });
+
+  it("keeps checking the others with --skip-env", async () => {
+    const dir = await dirWith(["Production", "QA"]);
+    const s = source(["Production", "QA", "Stage"]);
+    expect((await buildPlans(s, dir, undefined, ["QA"], true)).map((p) => [p.environment, p.changes.map((c) => c.kind)])).toEqual([
+      ["Stage", ["nofile"]],
+      ["Production", []],
+    ]);
+  });
+
+  it("lets --skip-env leave a Flagsmith environment with no flag file unmanaged", async () => {
+    const dir = await dirWith(["Production"]);
+    const s = source(["Production", "Sandbox", "Stage"]);
+    const plans = await buildPlans(s, dir, undefined, ["sandbox"], true);
+    expect(plans.map((p) => p.environment)).toEqual(["Stage", "Production"]);
+    expect(countDrift(await buildPlans(s, dir, undefined, ["Sandbox", "Stage"], true))).toBe(0);
+    // A name that is neither a flag file nor a Flagsmith environment is still a mistake.
+    await expect(buildPlans(s, dir, undefined, ["Sandbx"], true)).rejects.toThrow("No flag file or Flagsmith environment for environment(s) to skip: sandbx");
+    // Plan and apply still need a flag file for every skipped name.
+    await expect(buildPlans(s, dir, undefined, ["Sandbox"])).rejects.toThrow("No flag file for environment(s) to skip: sandbox");
   });
 
   it("with read-only keys, only checks the environments the keys cover", async () => {
@@ -292,5 +313,42 @@ describe("stale flag files (pull --prune)", () => {
     ]);
     expect(staleFlagFileWarning(dir, [])).toEqual([]);
     expect(await readdir(dir)).toContain("staging.yaml");
+  });
+
+  it("lists the flag files with their environments, skipping anything else", async () => {
+    const dir = await folder();
+    expect(await listFlagFiles(dir)).toEqual([
+      { name: "old.YML", environment: "Old" },
+      { name: "production.yaml", environment: "Production" },
+      { name: "staging.yaml", environment: "Staging" },
+    ]);
+    expect(await listFlagFiles(path.join(dir, "nope"))).toEqual([]);
+  });
+
+  it("refuses to treat files as stale when Flagsmith lists no environments (wrong or empty project)", async () => {
+    const dir = await folder();
+    const stale = await findStaleFlagFiles(dir, [], []);
+    expect(stale).toHaveLength(3);
+    const why = staleMismatch("Other", 0, stale, (await listFlagFiles(dir)).length);
+    expect(why).toContain('Flagsmith lists no environments for project "Other"');
+    expect(why).toContain("Check --project");
+  });
+
+  it("refuses when every flag file would go (a different project)", async () => {
+    const dir = await folder();
+    const stale = await findStaleFlagFiles(dir, ["Dev", "Live"], ["dev.yaml", "live.yaml"]);
+    expect(stale).toHaveLength(3);
+    const why = staleMismatch("Other", 2, stale, (await listFlagFiles(dir)).length);
+    expect(why).toContain('None of the flag files match an environment of project "Other"');
+    expect(why).toContain("Check --project");
+  });
+
+  it("allows pruning when some flag files still match, or nothing is stale", async () => {
+    const dir = await folder();
+    const count = (await listFlagFiles(dir)).length;
+    const stale = await findStaleFlagFiles(dir, ["Production", "Stage"], ["production.yaml", "stage.yaml"]);
+    expect(staleMismatch("Shop", 2, stale, count)).toBe("");
+    expect(staleMismatch("Shop", 0, [], 0)).toBe("");
+    expect(staleMismatch("Shop", 2, [], count)).toBe("");
   });
 });

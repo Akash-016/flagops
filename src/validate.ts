@@ -51,7 +51,7 @@ export function checkNonProduction(list: string[], environments: string[]): stri
   const problems: string[] = [];
   if (missing.length > 0) {
     problems.push(
-      `No flag file for non-production environment(s) ${missing.join(", ")}: both apply jobs would fail after merge. ` +
+      `No flag file for non-production environment(s) ${missing.map((n) => JSON.stringify(n)).join(", ")}: both apply jobs would fail after merge. ` +
         `Fix the workflows' lists or the flag files' environment names.`,
     );
   }
@@ -59,4 +59,11 @@ export function checkNonProduction(list: string[], environments: string[]): stri
     problems.push(`${prodLike.join(", ")} looks like production, so it must not be in the non-production list (it would apply without approval).`);
   }
   return problems.join(" ");
+}
+
+// Commander keeps only the last value of an option given twice. For --non-production that
+// would quietly drop a list, so refuse instead. Use as the option's parser.
+export function onceList(value: string, previous: string | undefined): string {
+  if (previous !== undefined) throw new Error("give --non-production once, as a comma-separated list");
+  return value;
 }
