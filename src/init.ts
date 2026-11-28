@@ -34,23 +34,71 @@ const exists = (file: string) =>
     () => false,
   );
 
+export type OwnerType = "User" | "Organization";
+
+// Whether a GitHub account is a user or an organization. GitHub's public API answers this
+// without a login. Returns undefined when it can't tell (offline, rate-limited, no such account).
+export async function githubOwnerType(owner: string): Promise<OwnerType | undefined> {
+  try {
+    const res = await fetch(`https://api.github.com/users/${encodeURIComponent(owner)}`, {
+      headers: { accept: "application/vnd.github+json", "user-agent": "flagops" },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return undefined;
+    const type = ((await res.json()) as { type?: unknown }).type;
+    return type === "User" || type === "Organization" ? type : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export interface RepoFiles {
+  written: string[]; // files written or changed
+  notes: string[]; // things the user should know or do next
+}
+
 // .github/CODEOWNERS, so workflow changes need a code owner's review (with the ruleset's
 // "require review from code owners"), and .env in .gitignore, so a local key file isn't committed.
-export async function writeRepoFiles(repoDir: string, owner: string | undefined): Promise<string[]> {
-  const done: string[] = [];
+// CODEOWNERS names a user as @login, but an organization only as @org/team: GitHub ignores a
+// bare @org, which would leave .github/ with no code owner.
+export async function writeRepoFiles(
+  repoDir: string,
+  owner: string | undefined,
+  lookupOwnerType: (owner: string) => Promise<OwnerType | undefined> = githubOwnerType,
+): Promise<RepoFiles> {
+  const written: string[] = [];
+  const notes: string[] = [];
   const codeowners = path.join(repoDir, ".github", "CODEOWNERS");
   if (owner && !(await exists(codeowners))) {
+    const type = await lookupOwnerType(owner);
+    const header = "# Changes to workflows (and to this file) need review from:\n";
+    let body: string;
+    if (type === "Organization") {
+      body =
+        `${header}# ${owner} is an organization, and GitHub only accepts a team here, not @${owner}.\n` +
+        `# Replace <your-team> with the team that reviews workflow changes, then remove the "# " below.\n` +
+        `# /.github/ @${owner}/<your-team>\n`;
+      notes.push(`.github/CODEOWNERS: ${owner} is an organization. Put your team's name in place of <your-team> and uncomment the rule.`);
+    } else {
+      body = `${header}/.github/ @${owner}\n`;
+      if (!type) {
+        notes.push(
+          `.github/CODEOWNERS: couldn't check whether ${owner} is a user or an organization, so it names @${owner} as a user. ` +
+            `If ${owner} is an organization, change it to @${owner}/<team>: GitHub ignores a bare @${owner}.`,
+        );
+      }
+    }
     await mkdir(path.dirname(codeowners), { recursive: true });
-    await writeFile(codeowners, `# Changes to workflows (and to this file) need review from:\n/.github/ @${owner}\n`, "utf8");
-    done.push(".github/CODEOWNERS");
+    await writeFile(codeowners, body, "utf8");
+    written.push(".github/CODEOWNERS");
   }
   const gitignore = path.join(repoDir, ".gitignore");
   const current = (await exists(gitignore)) ? await readFile(gitignore, "utf8") : "";
   if (!/^\.env$/m.test(current)) {
     await writeFile(gitignore, current + (current && !current.endsWith("\n") ? "\n" : "") + ".env\n", "utf8");
-    done.push(".gitignore (.env)");
+    written.push(".gitignore (.env)");
   }
-  return done;
+  return { written, notes };
 }
 
 export async function writeWorkflows(repoDir: string, templatesDir: string, opts: InitOptions): Promise<{ written: string[]; kept: string[] }> {

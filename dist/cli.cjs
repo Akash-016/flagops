@@ -10943,7 +10943,7 @@ var program = new Command();
 
 // src/config.ts
 var import_dotenv = __toESM(require_dist(), 1);
-if (!process.env.GITHUB_ACTIONS) (0, import_dotenv.config)({ path: [".env", "../.env"], quiet: true });
+if (!process.env.GITHUB_ACTIONS) (0, import_dotenv.config)({ path: ".env", quiet: true });
 function getApiUrl() {
   return (process.env.FLAGSMITH_API_URL || "http://localhost:8000/api/v1").replace(/\/+$/, "");
 }
@@ -31375,7 +31375,7 @@ function formatDriftMarkdown(plans) {
     lines.push("", `### ${code(p.environment)}`, "", "| Flag | In Git | Live in Flagsmith | |", "|---|---|---|---|");
     for (const c of p.changes) {
       const d = describeDrift(c);
-      lines.push(`| ${code(c.flag)} | ${d.git} | **${d.live}** | ${d.what} |`);
+      lines.push(`| ${c.kind === "environment" ? "(environment)" : code(c.flag)} | ${d.git} | **${d.live}** | ${d.what} |`);
     }
   }
   lines.push(
@@ -31397,7 +31397,7 @@ function formatDrift(plans) {
     lines.push(`${safe(p.environment)}:`);
     for (const c of p.changes) {
       const d = describeDrift(c);
-      lines.push(`  ${safe(c.flag)}: Git says ${plain(d.git)}, Flagsmith has ${plain(d.live)} (${d.what})`);
+      lines.push(`  ${c.kind === "environment" ? "(environment)" : safe(c.flag)}: Git says ${plain(d.git)}, Flagsmith has ${plain(d.live)} (${d.what})`);
     }
   }
   lines.push("", `Drift found in ${total} place${total === 1 ? "" : "s"}.`);
@@ -31800,23 +31800,53 @@ var exists = (file2) => (0, import_promises3.access)(file2).then(
   () => true,
   () => false
 );
-async function writeRepoFiles(repoDir, owner) {
-  const done = [];
+async function githubOwnerType(owner) {
+  try {
+    const res = await fetch(`https://api.github.com/users/${encodeURIComponent(owner)}`, {
+      headers: { accept: "application/vnd.github+json", "user-agent": "flagops" },
+      signal: AbortSignal.timeout(5e3)
+    });
+    if (!res.ok) return void 0;
+    const type = (await res.json()).type;
+    return type === "User" || type === "Organization" ? type : void 0;
+  } catch {
+    return void 0;
+  }
+}
+async function writeRepoFiles(repoDir, owner, lookupOwnerType = githubOwnerType) {
+  const written = [];
+  const notes = [];
   const codeowners = import_node_path4.default.join(repoDir, ".github", "CODEOWNERS");
   if (owner && !await exists(codeowners)) {
+    const type = await lookupOwnerType(owner);
+    const header = "# Changes to workflows (and to this file) need review from:\n";
+    let body;
+    if (type === "Organization") {
+      body = `${header}# ${owner} is an organization, and GitHub only accepts a team here, not @${owner}.
+# Replace <your-team> with the team that reviews workflow changes, then remove the "# " below.
+# /.github/ @${owner}/<your-team>
+`;
+      notes.push(`.github/CODEOWNERS: ${owner} is an organization. Put your team's name in place of <your-team> and uncomment the rule.`);
+    } else {
+      body = `${header}/.github/ @${owner}
+`;
+      if (!type) {
+        notes.push(
+          `.github/CODEOWNERS: couldn't check whether ${owner} is a user or an organization, so it names @${owner} as a user. If ${owner} is an organization, change it to @${owner}/<team>: GitHub ignores a bare @${owner}.`
+        );
+      }
+    }
     await (0, import_promises3.mkdir)(import_node_path4.default.dirname(codeowners), { recursive: true });
-    await (0, import_promises3.writeFile)(codeowners, `# Changes to workflows (and to this file) need review from:
-/.github/ @${owner}
-`, "utf8");
-    done.push(".github/CODEOWNERS");
+    await (0, import_promises3.writeFile)(codeowners, body, "utf8");
+    written.push(".github/CODEOWNERS");
   }
   const gitignore = import_node_path4.default.join(repoDir, ".gitignore");
   const current = await exists(gitignore) ? await (0, import_promises3.readFile)(gitignore, "utf8") : "";
   if (!/^\.env$/m.test(current)) {
     await (0, import_promises3.writeFile)(gitignore, current + (current && !current.endsWith("\n") ? "\n" : "") + ".env\n", "utf8");
-    done.push(".gitignore (.env)");
+    written.push(".gitignore (.env)");
   }
-  return done;
+  return { written, notes };
 }
 async function writeWorkflows(repoDir, templatesDir, opts) {
   const out = import_node_path4.default.join(repoDir, ".github", "workflows");
@@ -32066,7 +32096,10 @@ program2.command("init").description("Add the FlagOps GitHub workflows to this r
   for (const name of kept) console.log(`  kept  .github/workflows/${name} (already there; --force overwrites it)`);
   const remote = (0, import_node_child_process3.spawnSync)("git", ["config", "--get", "remote.origin.url"], { encoding: "utf8" }).stdout ?? "";
   const repo = githubRepo(remote);
-  for (const file2 of await writeRepoFiles(".", repo?.split("/")[0])) console.log(`  wrote ${file2}`);
+  const files = await writeRepoFiles(".", repo?.split("/")[0]);
+  for (const file2 of files.written) console.log(`  wrote ${file2}`);
+  for (const note of files.notes) console.log(`
+Note: ${note}`);
   console.log("\n" + checklist(options, repo));
 });
 program2.command("setup-github").description("Set up the GitHub side for this repo with the gh CLI: variable, secrets, environments, ruleset").option("--repo <owner/name>", "GitHub repository (default: this folder's origin remote)").option("-p, --project <id-or-name>", "Flagsmith project").option("--reviewer <login>", "GitHub user who may approve production (repeat for more)", collect).option("--approvals <n>", "approvals a pull request to the default branch needs (default: 1 with a teammate reviewer, 0 when you're the only maintainer)").option("--create-keys", "create the read-only server-side keys in Flagsmith (otherwise FLAGSMITH_ENVIRONMENT_KEYS is used)").option("-y, --yes", "don't ask for confirmation").action(async (opts) => {

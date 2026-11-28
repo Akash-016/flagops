@@ -453,7 +453,7 @@ export function formatDriftMarkdown(plans: EnvironmentPlan[]): string {
     lines.push("", `### ${code(p.environment)}`, "", "| Flag | In Git | Live in Flagsmith | |", "|---|---|---|---|");
     for (const c of p.changes) {
       const d = describeDrift(c);
-      lines.push(`| ${code(c.flag)} | ${d.git} | **${d.live}** | ${d.what} |`);
+      lines.push(`| ${c.kind === "environment" ? "(environment)" : code(c.flag)} | ${d.git} | **${d.live}** | ${d.what} |`);
     }
   }
   lines.push(
@@ -476,7 +476,8 @@ export function formatDrift(plans: EnvironmentPlan[]): string {
     lines.push(`${safe(p.environment)}:`);
     for (const c of p.changes) {
       const d = describeDrift(c);
-      lines.push(`  ${safe(c.flag)}: Git says ${plain(d.git)}, Flagsmith has ${plain(d.live)} (${d.what})`);
+      // A missing environment has no flag name.
+      lines.push(`  ${c.kind === "environment" ? "(environment)" : safe(c.flag)}: Git says ${plain(d.git)}, Flagsmith has ${plain(d.live)} (${d.what})`);
     }
   }
   lines.push("", `Drift found in ${total} place${total === 1 ? "" : "s"}.`);

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildPlans, liveFromDocument, type LiveSource } from "./state.js";
 import type { EnvironmentDocument, FlagsmithClient } from "./flagsmith.js";
-import { archiveConflicts, countActions, countDrift, formatDrift, segmentProblems } from "./diff.js";
+import { archiveConflicts, countActions, countDrift, formatDrift, formatDriftMarkdown, segmentProblems } from "./diff.js";
 import { applyPlans } from "./apply.js";
 
 const doc: EnvironmentDocument = {
@@ -155,7 +155,12 @@ flags:
       ["Production", ["update"]],
     ]);
     expect(countDrift(plans)).toBe(2);
-    expect(formatDrift(plans)).toContain("environment renamed or deleted outside Git");
+    expect(formatDrift(plans).split("\n")).toContain(
+      "  (environment): Git says this environment, Flagsmith has no such environment (Flagsmith has Production) (environment renamed or deleted outside Git)",
+    );
+    expect(formatDrift(plans)).toContain("Drift found in 2 places.");
+    expect(formatDriftMarkdown(plans)).toContain("| (environment) | this environment |");
+    expect(formatDriftMarkdown(plans)).not.toContain("<code></code>");
     await expect(applyPlans({} as FlagsmithClient, 1, plans)).rejects.toThrow(/no environment named QA/);
   });
 
