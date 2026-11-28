@@ -153,7 +153,7 @@ program
       process.exit(1);
     }
     console.log(
-      `\nDone. Still to do by hand: add a CODEOWNERS file (for example "/.github/ @your-team")` +
+      `\nDone. Still to do by hand: check .github/CODEOWNERS (flagops init writes it; GitHub needs @user or @org/team)` +
         (blockAdminBypass ? "" : ', turn off "Allow administrators to bypass" on the production environment once a teammate can approve') +
         ", then run flagops pull and commit the flag files.",
     );

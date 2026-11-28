@@ -22,7 +22,9 @@
 # so no pull request workflow can read it. Setup (Settings -> Environments):
 #   - "non-production": Deployment branches -> Selected branches -> main.
 #     Environment secret FLAGSMITH_ADMIN_KEY.
-#   - "production": the same, plus Required reviewers (who may approve production changes).
+#   - "production": the same, plus Required reviewers (who may approve production changes),
+#     Prevent self-review on, and Allow administrators to bypass off.
+#   (flagops setup-github does all of this.)
 # Don't keep FLAGSMITH_ADMIN_KEY as a repository secret. See "Security model" in the README.
 #
 # If Flagsmith is only reachable on a private network, use a self-hosted runner

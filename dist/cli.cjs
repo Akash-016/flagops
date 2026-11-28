@@ -31882,7 +31882,7 @@ function checklist(opts, repo) {
     "     gh secret set FLAGSMITH_ADMIN_KEY --env non-production",
     "     gh secret set FLAGSMITH_ADMIN_KEY --env production",
     `   On "production" also add Required reviewers, turn on Prevent self-review, and turn off Allow administrators to bypass.`,
-    `4. A ruleset on main (${repo ? `${settings}/rules` : "Settings -> Rules"}): require a pull request, the "validate" check, and code owner review for /.github/.`,
+    `4. A ruleset on main (${repo ? `${settings}/rules` : "Settings -> Rules"}): require a pull request, the "validate" check, and code owner review for /.github/ (init wrote .github/CODEOWNERS if it could tell your GitHub owner; commit it).`,
     `5. Export your flags and commit them: flagops pull --dir ${opts.dir}`,
     "",
     `The apply workflow applies ${opts.nonProduction.join(", ")} without approval and every other environment after a reviewer approves. To change that list, edit both jobs (or run init again with --non-production --force).`,
@@ -32162,7 +32162,7 @@ Stopped after ${result.done} of ${steps.length} steps. Fix the cause and run it 
   }
   console.log(
     `
-Done. Still to do by hand: add a CODEOWNERS file (for example "/.github/ @your-team")` + (blockAdminBypass ? "" : ', turn off "Allow administrators to bypass" on the production environment once a teammate can approve') + ", then run flagops pull and commit the flag files."
+Done. Still to do by hand: check .github/CODEOWNERS (flagops init writes it; GitHub needs @user or @org/team)` + (blockAdminBypass ? "" : ', turn off "Allow administrators to bypass" on the production environment once a teammate can approve') + ", then run flagops pull and commit the flag files."
   );
 });
 program2.command("check").description("Check the connection to Flagsmith").action(async () => {

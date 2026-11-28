@@ -52,7 +52,7 @@ Open http://localhost:8000, sign up, and create an organisation and a project.
 
 **2. Create an Admin API key**
 
-Organisation Settings → API Keys → Create. Put it in a `.env` file (never commit it):
+Organisation Settings → API Keys → Create. Put it in a `.env` file in the folder you run FlagOps from (never commit it; FlagOps reads `.env` from that folder only, and never inside GitHub Actions):
 
 ```bash
 FLAGSMITH_API_URL=http://localhost:8000/api/v1
@@ -82,11 +82,11 @@ npx github:Akash-016/flagops#v1 apply    # make the change (asks first)
 **5. Set up the GitHub Action for your team** (a few minutes with `setup-github`; 45–90 minutes by hand) in the repo that holds your `flags/` folder
 
 ```bash
-npx github:Akash-016/flagops#v1 init                         # writes the four workflows into .github/workflows/
-npx github:Akash-016/flagops#v1 init --production "Prod EU"  # if production has another name (or --dir for another folder)
+npx github:Akash-016/flagops#v1 init                                          # Development and Staging apply without approval
+npx github:Akash-016/flagops#v1 init --non-production "Development, Staging, QA"  # your own list (or --dir for another folder)
 ```
 
-`init` writes the [example workflows](examples/workflows), adjusted to your folder and production name, and prints the steps below with links to your repository's settings pages.
+`init` writes the four [example workflows](examples/workflows) into `.github/workflows/`, adjusted to your folder and non-production environments. It also writes `.github/CODEOWNERS` if you have none (for an organization, a placeholder to fill in with `@org/team`, because GitHub ignores a bare `@org`), adds `.env` to `.gitignore`, and prints the steps below with links to your repository's settings pages. The listed non-production environments apply without approval; every other environment, including ones you add later, waits for a reviewer.
 
 **Or let FlagOps do the GitHub settings** with the [GitHub CLI](https://cli.github.com) (`gh auth login` first, with admin rights on the repo):
 
@@ -94,14 +94,14 @@ npx github:Akash-016/flagops#v1 init --production "Prod EU"  # if production has
 npx github:Akash-016/flagops#v1 setup-github --create-keys --reviewer your-teammate
 ```
 
-It shows its plan and asks before changing anything. It creates the read-only keys in Flagsmith (`--create-keys`), then sets the variable, both secrets, both environments limited to `main`, the production reviewers with self-review blocked, and the ruleset on `main`. Running it again updates the same settings instead of adding copies. It turns off admin bypass only when someone other than you can approve, so a single maintainer is never locked out of Production. Left for you: a `CODEOWNERS` file and the first `flagops pull`.
+It shows its plan and asks before changing anything. With `--create-keys` it reuses the read-only "flagops-ci" keys in Flagsmith when it can see them, and creates the rest. Then it sets the variable, both secrets, both environments limited to the repository's default branch, the production reviewers with self-review blocked, and a ruleset on the default branch. With a teammate reviewer, the ruleset needs 1 approval and code owner review (`--approvals` changes the number). If you are the only maintainer, it asks for no approval and no code owner review, so you can still merge, and it leaves admin bypass on, so you are never locked out of Production. Running it again updates the same settings instead of adding copies. Left for you: run `init` first if you haven't (for `CODEOWNERS`), then the first `flagops pull`.
 
 Or do it by hand:
 
 - [ ] **Read-only keys.** In Flagsmith, create a server-side key for each environment (Environment settings → SDK Keys → Server-side). These can read flags but not change them.
 - [ ] **Variable and secret.** Settings → Secrets and variables → Actions: add the variable `FLAGSMITH_API_URL` and the secret `FLAGSMITH_ENVIRONMENT_KEYS` (the server-side keys, separated by spaces). `plan` and `drift` use these.
 - [ ] **Environments.** Settings → Environments: create `non-production` and `production`. For both, set Deployment branches to `main` only and add the environment secret `FLAGSMITH_ADMIN_KEY`. For `production`, also add Required reviewers, turn on Prevent self-review, and turn off Allow administrators to bypass (on by default). Only `apply` uses the admin key. **Check your GitHub plan:** in private repositories, environments (with their secrets and branch limits) need GitHub Pro, Team or Enterprise, and required reviewers need Enterprise. On GitHub Free, use a public repository.
-- [ ] **Ruleset.** Protect `main` with a ruleset: require a pull request with at least one approval, require review from code owners, and make `validate` a required status check. Add a `CODEOWNERS` line such as `/.github/ @your-team`, so workflow changes (and `CODEOWNERS` itself) need review.
+- [ ] **Ruleset.** Protect the default branch with a ruleset: require a pull request with at least one approval, require review from code owners, and make `validate` a required status check. `flagops init` writes a `CODEOWNERS` line for `/.github/`, so workflow changes (and `CODEOWNERS` itself) need review; in an organization, name a team (`@org/team`). A one-person repository can't approve its own pull requests, so use 0 approvals and no code owner review there (`setup-github` does this).
 - [ ] **Flags in Git.** Run `flagops pull`, commit `flags/`, and open a pull request with one small change to see the plan comment.
 - [ ] Read the [security model](#security-model).
 
@@ -135,8 +135,8 @@ With read-only keys, segment overrides and their priorities come from the enviro
 
 | Command | What it does |
 |---|---|
-| `flagops setup-github` | Set the GitHub side through the `gh` CLI: variable, secrets, environments, reviewers, ruleset (`--create-keys`, `--reviewer`, `--approvals`, `--yes`) |
-| `flagops init` | Write the four GitHub workflows into `.github/workflows/` and list the setup steps left (`--production`, `--dir`, `--force`) |
+| `flagops setup-github` | Set the GitHub side through the `gh` CLI: variable, secrets, environments, reviewers, ruleset (`--create-keys`, `--reviewer`, `--approvals`, `--repo`, `--project`, `--yes`) |
+| `flagops init` | Write the four GitHub workflows, `.github/CODEOWNERS` and a `.gitignore` line for `.env`, and list the setup steps left (`--non-production`, `--dir`, `--force`) |
 | `flagops validate` | Check the flag files without connecting to Flagsmith: schema, one file per environment, same flags in every file |
 | `flagops check` | Test the connection and list projects |
 | `flagops pull` | Write each environment's flags to `flags/<environment>.yaml` |
@@ -226,8 +226,10 @@ If Flagsmith holds a flag whose name or value FlagOps can't write back unchanged
 |---|---|---|
 | `validate` | none | Checks the files offline |
 | `plan` | `environment-keys` | Posts (and keeps updating) one plan comment on the pull request |
-| `apply` | `admin-key` | Applies the YAML. Put production in a job with `environment: production` for approval |
+| `apply` | `admin-key` | Applies the YAML. Use two jobs (below) so production waits for approval |
 | `drift` | `environment-keys` | Opens an issue on drift and closes it when Flagsmith matches Git again |
+
+**Apply in two jobs**, as in the [example](examples/workflows/flagops-apply.yml). The first has `environment: non-production`, `environments: Development, Staging` and `allow-production: "false"`, so it refuses anything that looks like production. The second has `environment: production` and `skip-environments: Development, Staging`, so every other environment, including ones you add later, waits for a reviewer. Keep both lists the same (`flagops init --non-production` sets both). All inputs, with defaults, are described in [`action.yml`](action.yml).
 
 `plan` and `drift` also accept `admin-key` if you don't set `environment-keys`, but then a pull request workflow holds the admin key.
 
@@ -265,11 +267,11 @@ FlagOps makes Git the record of every flag change, and makes production changes 
 - `apply` stops at the first failed change and lists what it did; there is no rollback. Run it again after fixing the cause.
 - `apply` makes each environment match its whole flag file, not only the flags a merge changed. A dashboard change made since the last drift check is undone by the next apply. The example apply workflow writes the Production plan to the run summary before the approval, so the reviewer sees such a change first.
 - The Production plan in the run summary is made before the approval. A dashboard change in Production between that plan and the approval is applied over too; the production job's log lists what it changed, and the next drift check would have reported it.
-- `apply` refuses to run for a commit that is no longer the tip of its branch, so re-running an old workflow run can't put old flag files back (`latest-only: false` turns this off).
+- `apply` refuses to run if the flag files on the branch have changed since the run's commit, so re-running an old workflow run can't put old flag files back (`latest-only: false` turns this off). Other newer commits don't block it.
 - Rejecting the production deployment leaves Development and Staging applied and Git ahead of Production. Revert the pull request; otherwise the next drift check reports the difference and the next approved apply makes the rejected change.
 - Creating a flag creates it in every environment, even with `--env`.
 - Environment documents don't say whether a flag is archived, so with read-only keys, `plan` and `drift` compare archived flags' settings but can't see a flag archived or unarchived in the dashboard. The plan comment says so. Commands with the admin key notice, and `apply` stops with a message saying what to do.
-- Flagsmith calls time out after 30 seconds (set `FLAGSMITH_TIMEOUT` in seconds to change it). Reads are retried twice, and any call Flagsmith rate-limits (429) is retried after the time it asks for; other writes are not retried.
+- Flagsmith calls time out after 30 seconds (set `FLAGSMITH_TIMEOUT`, or the Action's `timeout` input, to 1-3600 seconds to change it). Reads are retried twice after a timeout or server error. A call that gets 429 (rate limited), read or write, waits for the `Retry-After` time (at most 30 seconds; 2, then 4 seconds if there is none) and tries again, twice at most. Other writes are not retried.
 - A new flag must be listed in every environment file, because Flagsmith creates each flag in every environment.
 - Free Flagsmith organisations get one project; FlagOps works with one project per flags folder.
 - `stale` uses Flagsmith's last-update time for each environment's flag state.

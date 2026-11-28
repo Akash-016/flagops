@@ -18,7 +18,7 @@ inputs:
     required: false
     default: ""
   environment-keys:
-    description: "Read-only server-side environment keys (ser...), one per environment, separated by spaces or new lines. Used by plan and drift instead of admin-key"
+    description: "Read-only server-side environment keys (ser...), one per environment, separated by spaces, commas or new lines. Used by plan and drift instead of admin-key"
     required: false
     default: ""
   project:
