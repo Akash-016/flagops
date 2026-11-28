@@ -37,7 +37,10 @@ export type Change =
   | { kind: "segment"; flag: string; segment: string; found: number }
   // The flag file names an environment Flagsmith doesn't have (renamed or deleted there).
   // flag is "" so it sorts first; apply stops before changing anything while this is so.
-  | { kind: "environment"; flag: ""; known: string[] };
+  | { kind: "environment"; flag: ""; known: string[] }
+  // Flagsmith has this environment but no flag file describes it (added or renamed there).
+  // Only drift reports it, and only when it looks at the whole project.
+  | { kind: "nofile"; flag: "" };
 
 export interface EnvironmentPlan {
   environment: string;
@@ -256,6 +259,8 @@ function describe(change: Change): string {
     }
     case "environment":
       return `  ! no such environment in Flagsmith (renamed or deleted?); it has: ${change.known.map(safe).join(", ")}`;
+    case "nofile":
+      return `  ! no flag file for this environment (run flagops pull)`;
     case "segment":
       return `  ! ${flag} [segment ${safe(change.segment)}]: ${change.found === 0 ? "no such segment in Flagsmith" : `${change.found} segments have this name`} (apply leaves this flag's overrides alone)`;
     case "order":
@@ -330,6 +335,8 @@ function planRow(c: Change): string {
     }
     case "environment":
       return `| ! | (environment) | no such environment in Flagsmith | apply stops until the file or Flagsmith is fixed |`;
+    case "nofile":
+      return `| ! | (environment) | no flag file | run flagops pull to add one |`;
     case "segment":
       return `| ! | ${code(c.flag)} for segment ${code(c.segment)} | ${c.found === 0 ? "no such segment in Flagsmith" : `${c.found} segments with this name`} | apply leaves this flag's overrides alone until fixed |`;
   }
@@ -403,6 +410,8 @@ function describeDrift(c: Change): { git: string; live: string; what: string } {
       return { git: `segments ${c.after.map(code).join(", ")}`, live: `segments ${c.before.map(code).join(", ")}`, what: "segment order changed outside Git" };
     case "environment":
       return { git: "this environment", live: `no such environment (Flagsmith has ${c.known.map(code).join(", ")})`, what: "environment renamed or deleted outside Git" };
+    case "nofile":
+      return { git: "no flag file", live: "this environment", what: "environment added or renamed outside Git; run flagops pull" };
     case "segment":
       return c.found === 0
         ? { git: `override for segment ${code(c.segment)}`, live: "no such segment", what: "segment renamed or deleted outside Git" }
@@ -459,7 +468,7 @@ export function formatDriftMarkdown(plans: EnvironmentPlan[]): string {
     lines.push("", `### ${code(p.environment)}`, "", "| Flag | In Git | Live in Flagsmith | |", "|---|---|---|---|");
     for (const c of p.changes) {
       const d = describeDrift(c);
-      lines.push(`| ${c.kind === "environment" ? "(environment)" : code(c.flag)} | ${d.git} | **${d.live}** | ${d.what} |`);
+      lines.push(`| ${c.flag === "" ? "(environment)" : code(c.flag)} | ${d.git} | **${d.live}** | ${d.what} |`);
     }
   }
   lines.push(
@@ -483,7 +492,7 @@ export function formatDrift(plans: EnvironmentPlan[]): string {
     for (const c of p.changes) {
       const d = describeDrift(c);
       // A missing environment has no flag name.
-      lines.push(`  ${c.kind === "environment" ? "(environment)" : safe(c.flag)}: Git says ${plain(d.git)}, Flagsmith has ${plain(d.live)} (${d.what})`);
+      lines.push(`  ${c.flag === "" ? "(environment)" : safe(c.flag)}: Git says ${plain(d.git)}, Flagsmith has ${plain(d.live)} (${d.what})`);
     }
   }
   lines.push("", `Drift found in ${total} place${total === 1 ? "" : "s"}.`);

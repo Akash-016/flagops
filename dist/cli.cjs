@@ -31241,6 +31241,8 @@ function describe3(change) {
     }
     case "environment":
       return `  ! no such environment in Flagsmith (renamed or deleted?); it has: ${change.known.map(safe).join(", ")}`;
+    case "nofile":
+      return `  ! no flag file for this environment (run flagops pull)`;
     case "segment":
       return `  ! ${flag} [segment ${safe(change.segment)}]: ${change.found === 0 ? "no such segment in Flagsmith" : `${change.found} segments have this name`} (apply leaves this flag's overrides alone)`;
     case "order":
@@ -31298,6 +31300,8 @@ function planRow(c) {
     }
     case "environment":
       return `| ! | (environment) | no such environment in Flagsmith | apply stops until the file or Flagsmith is fixed |`;
+    case "nofile":
+      return `| ! | (environment) | no flag file | run flagops pull to add one |`;
     case "segment":
       return `| ! | ${code(c.flag)} for segment ${code(c.segment)} | ${c.found === 0 ? "no such segment in Flagsmith" : `${c.found} segments with this name`} | apply leaves this flag's overrides alone until fixed |`;
   }
@@ -31355,6 +31359,8 @@ function describeDrift(c) {
       return { git: `segments ${c.after.map(code).join(", ")}`, live: `segments ${c.before.map(code).join(", ")}`, what: "segment order changed outside Git" };
     case "environment":
       return { git: "this environment", live: `no such environment (Flagsmith has ${c.known.map(code).join(", ")})`, what: "environment renamed or deleted outside Git" };
+    case "nofile":
+      return { git: "no flag file", live: "this environment", what: "environment added or renamed outside Git; run flagops pull" };
     case "segment":
       return c.found === 0 ? { git: `override for segment ${code(c.segment)}`, live: "no such segment", what: "segment renamed or deleted outside Git" } : { git: `override for segment ${code(c.segment)}`, live: `${c.found} segments with this name`, what: "segment name no longer unique" };
   }
@@ -31377,7 +31383,7 @@ function formatDriftMarkdown(plans) {
     lines.push("", `### ${code(p.environment)}`, "", "| Flag | In Git | Live in Flagsmith | |", "|---|---|---|---|");
     for (const c of p.changes) {
       const d = describeDrift(c);
-      lines.push(`| ${c.kind === "environment" ? "(environment)" : code(c.flag)} | ${d.git} | **${d.live}** | ${d.what} |`);
+      lines.push(`| ${c.flag === "" ? "(environment)" : code(c.flag)} | ${d.git} | **${d.live}** | ${d.what} |`);
     }
   }
   lines.push(
@@ -31399,7 +31405,7 @@ function formatDrift(plans) {
     lines.push(`${safe(p.environment)}:`);
     for (const c of p.changes) {
       const d = describeDrift(c);
-      lines.push(`  ${c.kind === "environment" ? "(environment)" : safe(c.flag)}: Git says ${plain(d.git)}, Flagsmith has ${plain(d.live)} (${d.what})`);
+      lines.push(`  ${c.flag === "" ? "(environment)" : safe(c.flag)}: Git says ${plain(d.git)}, Flagsmith has ${plain(d.live)} (${d.what})`);
     }
   }
   lines.push("", `Drift found in ${total} place${total === 1 ? "" : "s"}.`);
@@ -31534,6 +31540,42 @@ ${problems.map((p) => `  - ${p}`).join("\n")}`);
   }
   return named.map((n) => n.file);
 }
+async function findStaleFlagFiles(dir, environments, keep = []) {
+  let names;
+  try {
+    names = (await (0, import_promises2.readdir)(dir)).filter((n) => /\.ya?ml$/i.test(n)).sort();
+  } catch {
+    return [];
+  }
+  const known = new Set(environments.map((e) => e.toLowerCase()));
+  const stale = [];
+  for (const name of names) {
+    if (keep.includes(name)) continue;
+    const full = import_node_path3.default.join(dir, name);
+    try {
+      if (!(await (0, import_promises2.lstat)(full)).isFile()) continue;
+      const file2 = parseFlagFile(await (0, import_promises2.readFile)(full, "utf8"), name);
+      if (!known.has(file2.environment.toLowerCase())) stale.push({ name, environment: file2.environment });
+    } catch {
+    }
+  }
+  return stale;
+}
+async function removeStaleFlagFiles(dir, stale) {
+  const lines = [];
+  for (const s of stale) {
+    await (0, import_promises2.unlink)(import_node_path3.default.join(dir, s.name));
+    lines.push(`  removed ${import_node_path3.default.join(dir, s.name)} (environment ${JSON.stringify(s.environment)} isn't in Flagsmith)`);
+  }
+  return lines;
+}
+function staleFlagFileWarning(dir, stale) {
+  if (stale.length === 0) return [];
+  return [
+    ...stale.map((s) => `  stale ${import_node_path3.default.join(dir, s.name)}: environment ${JSON.stringify(s.environment)} isn't in Flagsmith (renamed or deleted?), so apply stops while this file is there.`),
+    `  Run flagops pull --prune to delete ${stale.length === 1 ? "it" : "them"}, or rename the environment back in Flagsmith.`
+  ];
+}
 async function readNamedFlagFiles(dir) {
   let names;
   try {
@@ -31636,7 +31678,7 @@ async function keySource(apiUrl, keys) {
     segmentNames: async () => (docs[0]?.project.segments ?? []).map((s) => s.name)
   };
 }
-async function buildPlans(source, dir, onlyEnvs, skipEnvs) {
+async function buildPlans(source, dir, onlyEnvs, skipEnvs, missingFiles = false) {
   const [allFiles, environments] = await Promise.all([readFlagFiles(dir), source.listEnvironments()]);
   let files = allFiles;
   if (onlyEnvs && onlyEnvs.length > 0) {
@@ -31681,6 +31723,13 @@ async function buildPlans(source, dir, onlyEnvs, skipEnvs) {
       featureIds: new Map([...live].flatMap(([name, l]) => l.featureId === void 0 ? [] : [[name, l.featureId]])),
       segmentOrder: new Map(Object.entries(file2.flags).flatMap(([name, e]) => e.segments ? [[name, e.segments.map((o) => o.segment)]] : []))
     });
+  }
+  const restricted = (onlyEnvs?.length ?? 0) > 0 || (skipEnvs?.length ?? 0) > 0;
+  if (missingFiles && !restricted) {
+    for (const env of environments) {
+      if (allFiles.some((f) => f.environment.toLowerCase() === env.name.toLowerCase())) continue;
+      plans.push({ environment: env.name, changes: [{ kind: "nofile", flag: "" }], env, featureIds: /* @__PURE__ */ new Map(), segmentOrder: /* @__PURE__ */ new Map(), multivariate: /* @__PURE__ */ new Set() });
+    }
   }
   const problems = [];
   for (const p of plans) {
@@ -32181,7 +32230,7 @@ program2.command("check").description("Check the connection to Flagsmith").actio
   console.log(`Connected to ${getConfig().apiUrl}`);
   for (const p of projects) console.log(`  project ${p.id}: ${p.name}`);
 });
-program2.command("pull").description("Export each environment's flags to <dir>/<environment>.yaml").option("-p, --project <id-or-name>", "Flagsmith project").option("-d, --dir <dir>", "folder for the flag files", "flags").action(async (opts) => {
+program2.command("pull").description("Export each environment's flags to <dir>/<environment>.yaml").option("-p, --project <id-or-name>", "Flagsmith project").option("-d, --dir <dir>", "folder for the flag files", "flags").option("--prune", "delete flag files whose environment Flagsmith no longer has (renamed or deleted there)").action(async (opts) => {
   const fs2 = client();
   const project = await resolveProject(fs2, opts.project);
   const [environments, features] = await Promise.all([
@@ -32224,6 +32273,10 @@ program2.command("pull").description("Export each environment's flags to <dir>/<
     for (const name of skipped.keys()) delete file2.flags[name];
     for (const name of noOverrides.keys()) if (file2.flags[name]) delete file2.flags[name].segments;
   }
+  const envNames = environments.map((e) => e.name);
+  const written = files.map((f) => import_node_path5.default.basename(f.target));
+  const stale = await findStaleFlagFiles(opts.dir, envNames, written);
+  if (opts.prune) for (const line of await removeStaleFlagFiles(opts.dir, stale)) console.log(line);
   await (0, import_promises4.mkdir)(opts.dir, { recursive: true });
   for (const { target, file: file2 } of files) {
     await (0, import_promises4.writeFile)(target, toYaml(file2), "utf8");
@@ -32234,6 +32287,10 @@ program2.command("pull").description("Export each environment's flags to <dir>/<
   }
   for (const [name, reason] of noOverrides) {
     console.error(`  ${JSON.stringify(name)}: segment overrides left out (${reason}); the flag's own settings were written, and its overrides stay unmanaged until that is fixed.`);
+  }
+  if (!opts.prune && stale.length > 0) {
+    const still = await findStaleFlagFiles(opts.dir, envNames, written);
+    for (const line of staleFlagFileWarning(opts.dir, still)) console.error(line);
   }
 });
 function collect(value, previous = []) {
@@ -32267,7 +32324,7 @@ program2.command("plan").description("Show what apply would change, without chan
 });
 program2.command("drift").description("Check whether Flagsmith still matches the flag files. Exit code 2 means drift.").option("-p, --project <id-or-name>", "Flagsmith project").option("-d, --dir <dir>", "folder with the flag files", "flags").option("-e, --env <name>", "only this environment (repeat for more)", collect).option("--skip-env <name>", "leave this environment out (repeat for more)", collect).option("-f, --format <format>", "text or markdown", "text").option("-o, --out <file>", "also write the report to this file").action(async (opts) => {
   if (!["text", "markdown"].includes(opts.format)) throw new Error(`--format must be text or markdown`);
-  const plans = await buildPlans(await readSource(opts.project), opts.dir, opts.env, opts.skipEnv);
+  const plans = await buildPlans(await readSource(opts.project), opts.dir, opts.env, opts.skipEnv, true);
   const output2 = opts.format === "markdown" ? formatDriftMarkdown(plans) : formatDrift(plans);
   console.log(output2);
   if (opts.out) await (0, import_promises4.writeFile)(opts.out, output2, "utf8");

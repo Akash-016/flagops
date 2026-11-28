@@ -72,7 +72,7 @@ npm run seed
 npx github:Akash-016/flagops#v1 pull
 ```
 
-This writes `flags/development.yaml`, `flags/staging.yaml` and `flags/production.yaml`. Edit one, then:
+This writes `flags/development.yaml`, `flags/staging.yaml` and `flags/production.yaml`. If you later rename or delete an environment in Flagsmith, `pull` names the old file it left behind (`apply` stops while it is there); `pull --prune` deletes it. Edit one, then:
 
 ```bash
 npx github:Akash-016/flagops#v1 plan     # what would change
@@ -139,13 +139,17 @@ With read-only keys, segment overrides and their priorities come from the enviro
 | `flagops init` | Write the four GitHub workflows, `.github/CODEOWNERS` and a `.gitignore` line for `.env`, and list the setup steps left (`--non-production`, `--branch`, `--reviewer`, `--dir`, `--force`) |
 | `flagops validate` | Check the flag files without connecting to Flagsmith: schema, one file per environment, same flags in every file |
 | `flagops check` | Test the connection and list projects |
-| `flagops pull` | Write each environment's flags to `flags/<environment>.yaml` |
+| `flagops pull` | Write each environment's flags to `flags/<environment>.yaml`. `--prune` deletes flag files whose environment Flagsmith no longer has; without it, `pull` lists them |
 | `flagops plan` | Show what `apply` would change and where the changed flags are used in code |
 | `flagops apply` | Make Flagsmith match the YAML. Asks first; `--yes` skips the question (CI) |
-| `flagops drift` | Report differences between Flagsmith and YAML. Exit code 2 means drift |
+| `flagops drift` | Report differences between Flagsmith and YAML, including Flagsmith environments with no flag file. Exit code 2 means drift |
 | `flagops stale` | List flags with the same setting everywhere, unchanged for `--days` (default 30) |
 
 `plan` and `drift` use read-only keys when `FLAGSMITH_ENVIRONMENT_KEYS` is set (server-side keys separated by spaces), and the admin key otherwise.
+
+`pull --prune` only deletes `.yaml`/`.yml` files that are valid flag files naming an environment Flagsmith doesn't have. It never touches other files and skips symbolic links.
+
+`drift` reports a Flagsmith environment with no flag file as drift (exit code 2, and the drift issue), so a new or renamed environment doesn't go unmanaged. It checks this only when it looks at every environment: not with `--env` or `--skip-env`. With read-only keys it only knows the environments it has keys for, so an environment without a key isn't reported.
 
 Common options:
 
@@ -254,7 +258,7 @@ FlagOps makes Git the record of every flag change, and makes production changes 
 **Other points:**
 
 - **Fork pull requests get no secrets.** The examples run only `validate` for forks and skip `plan`.
-- **Drift is a backstop for what FlagOps manages.** A change to a flag's default on/off or value outside a reviewed merge, from the dashboard or from a misused key, shows up in the next drift check as an issue, archived flags included. Drift sees segment overrides on flags with a `segments` list; it does not see identity overrides, segment rules, or environments with no flag file. With read-only keys it also can't see whether a flag is archived; run drift with the admin key from a scheduled job on `main` to catch that.
+- **Drift is a backstop for what FlagOps manages.** A change to a flag's default on/off or value outside a reviewed merge, from the dashboard or from a misused key, shows up in the next drift check as an issue, archived flags included. Drift sees segment overrides on flags with a `segments` list; it does not see identity overrides or segment rules. It reports environments with no flag file, but with read-only keys only those it has a key for. With read-only keys it also can't see whether a flag is archived; run drift with the admin key from a scheduled job on `main` to catch that.
 - **Self-hosted runners belong on private repos.** On a public repo, a fork pull request can add a workflow that runs on the runner's machine. If you must (the [demo](https://github.com/Akash-016/flagops-demo) does, to reach a laptop), require approval for workflows from all outside contributors, and keep no other secrets on that machine: any job that reaches the runner can read them. If the runner's machine also hosts Flagsmith, as in the demo, a job on it can likely reach Flagsmith's database directly and skip every control above, so do this only for a demo.
 - **`stale` needs the admin key**, because only the Admin API reports when each flag last changed. Run it locally, not from pull requests.
 

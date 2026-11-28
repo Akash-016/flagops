@@ -23,7 +23,7 @@ import {
 } from "./diff.js";
 import { findReferences } from "./references.js";
 import { findStaleFlags, formatStale, formatStaleMarkdown } from "./stale.js";
-import { adminSource, buildPlans, keySource, readFlagFiles, type LiveSource } from "./state.js";
+import { adminSource, buildPlans, findStaleFlagFiles, keySource, removeStaleFlagFiles, staleFlagFileWarning, readFlagFiles, type LiveSource } from "./state.js";
 import { applyPlans } from "./apply.js";
 import { checklist, githubRepo, writeRepoFiles, writeWorkflows } from "./init.js";
 import { fileURLToPath } from "node:url";
@@ -181,7 +181,8 @@ program
   .description("Export each environment's flags to <dir>/<environment>.yaml")
   .option("-p, --project <id-or-name>", "Flagsmith project")
   .option("-d, --dir <dir>", "folder for the flag files", "flags")
-  .action(async (opts: { project?: string; dir: string }) => {
+  .option("--prune", "delete flag files whose environment Flagsmith no longer has (renamed or deleted there)")
+  .action(async (opts: { project?: string; dir: string; prune?: boolean }) => {
     const fs = client();
     const project = await resolveProject(fs, opts.project);
     const [environments, features] = await Promise.all([
@@ -234,6 +235,14 @@ program
       for (const name of noOverrides.keys()) if (file.flags[name]) delete file.flags[name].segments;
     }
 
+    // Flag files left from environments renamed or deleted in Flagsmith: apply stops while they
+    // are there. Files pull is about to write are replaced anyway, so they don't count.
+    const envNames = environments.map((e) => e.name);
+    const written = files.map((f) => path.basename(f.target));
+    const stale = await findStaleFlagFiles(opts.dir, envNames, written);
+    // Delete before writing: on a case-insensitive disk "Staging.yaml" and "staging.yaml" are one file.
+    if (opts.prune) for (const line of await removeStaleFlagFiles(opts.dir, stale)) console.log(line);
+
     await mkdir(opts.dir, { recursive: true });
     for (const { target, file } of files) {
       await writeFile(target, toYaml(file), "utf8");
@@ -244,6 +253,11 @@ program
     }
     for (const [name, reason] of noOverrides) {
       console.error(`  ${JSON.stringify(name)}: segment overrides left out (${reason}); the flag's own settings were written, and its overrides stay unmanaged until that is fixed.`);
+    }
+    if (!opts.prune && stale.length > 0) {
+      // Check again: writing may have replaced one of them (a name that differs only in case).
+      const still = await findStaleFlagFiles(opts.dir, envNames, written);
+      for (const line of staleFlagFileWarning(opts.dir, still)) console.error(line);
     }
   });
 
@@ -320,7 +334,8 @@ program
   .option("-o, --out <file>", "also write the report to this file")
   .action(async (opts: { project?: string; dir: string; env?: string[]; skipEnv?: string[]; format: string; out?: string }) => {
     if (!["text", "markdown"].includes(opts.format)) throw new Error(`--format must be text or markdown`);
-    const plans = await buildPlans(await readSource(opts.project), opts.dir, opts.env, opts.skipEnv);
+    // missingFiles: also report Flagsmith environments with no flag file (whole-project runs only).
+    const plans = await buildPlans(await readSource(opts.project), opts.dir, opts.env, opts.skipEnv, true);
     const output = opts.format === "markdown" ? formatDriftMarkdown(plans) : formatDrift(plans);
     console.log(output);
     if (opts.out) await writeFile(opts.out, output, "utf8");
