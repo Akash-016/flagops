@@ -31051,6 +31051,10 @@ var CODE_EXTENSIONS = /* @__PURE__ */ new Set([
   ".env",
   ".properties"
 ]);
+var isCode = (name) => {
+  const lower = name.toLowerCase();
+  return CODE_EXTENSIONS.has(import_node_path2.default.extname(lower)) || lower === ".env" || lower.startsWith(".env.");
+};
 var MAX_FILE_BYTES = 1024 * 1024;
 async function* walk(root, dir, skip) {
   let entries;
@@ -31064,7 +31068,7 @@ async function* walk(root, dir, skip) {
     const rel = import_node_path2.default.relative(root, full).split(import_node_path2.default.sep).join("/");
     if (e.isDirectory()) {
       if (!SKIP_DIRS.has(e.name) && !skip.has(rel)) yield* walk(root, full, skip);
-    } else if (e.isFile() && CODE_EXTENSIONS.has(import_node_path2.default.extname(e.name).toLowerCase()) && !skip.has(rel)) {
+    } else if (e.isFile() && isCode(e.name) && !skip.has(rel)) {
       yield full;
     }
   }
@@ -31191,6 +31195,7 @@ function environmentRank(name) {
   return 0;
 }
 var isProduction = (name) => environmentRank(name) === 2;
+var waitsForApproval = (name, nonProduction) => nonProduction ? !nonProduction.some((n) => n.toLowerCase() === name.toLowerCase()) : isProduction(name);
 function productionFirst(plans) {
   return [...plans].sort(
     (a, b) => environmentRank(b.environment) - environmentRank(a.environment) || a.environment.localeCompare(b.environment)
@@ -31310,7 +31315,7 @@ function planRow(c) {
 function multivariateNote(flags) {
   return `Multivariate: ${flags.map(code).join(", ")}. FlagOps sets the control value; the variant weights stay as set in Flagsmith, so some users get a variant instead.`;
 }
-function formatPlanMarkdown(plans, refs, notes = []) {
+function formatPlanMarkdown(plans, refs, notes = [], nonProduction) {
   const actions = countActions(plans);
   const lines = [COMMENT_MARKER, "## FlagOps plan", ""];
   lines.push(actions === 0 ? "No flag changes." : `**${changesLabel(actions)}** will be applied when this is merged.`);
@@ -31323,8 +31328,8 @@ function formatPlanMarkdown(plans, refs, notes = []) {
     if (p.changes.length === 0) continue;
     const isProd = isProduction(p.environment);
     lines.push("", `### ${code(p.environment)}${isProd ? " (production)" : ""}`, "");
-    if (isProd && p.changes.some(isAction)) {
-      lines.push("> [!WARNING]", "> Changes production. A reviewer must approve before they apply.", "");
+    if (waitsForApproval(p.environment, nonProduction) && p.changes.some(isAction)) {
+      lines.push("> [!WARNING]", `> ${approvalNote(nonProduction)}`, "");
     }
     lines.push("| | Flag | Before | After |", "|---|---|---|---|");
     for (const c of p.changes) lines.push(planRow(c));
@@ -31366,6 +31371,7 @@ function describeDrift(c) {
       return c.found === 0 ? { git: `override for segment ${code(c.segment)}`, live: "no such segment", what: "segment renamed or deleted outside Git" } : { git: `override for segment ${code(c.segment)}`, live: `${c.found} segments with this name`, what: "segment name no longer unique" };
   }
 }
+var approvalNote = (nonProduction) => nonProduction ? "Not in the non-production list, so these changes wait for a reviewer's approval." : "Changes production. A reviewer must approve before they apply.";
 function formatDriftMarkdown(plans) {
   const total = countDrift(plans);
   const lines = [DRIFT_MARKER];
@@ -31412,10 +31418,13 @@ function formatDrift(plans) {
   lines.push("", `Drift found in ${total} place${total === 1 ? "" : "s"}.`);
   return lines.join("\n");
 }
-function formatPlan(plans, refs) {
+function formatPlan(plans, refs, approval) {
   const lines = [];
   for (const p of plans) {
     lines.push(`${safe(p.environment)}:`);
+    if (approval && waitsForApproval(p.environment, approval.nonProduction) && p.changes.some(isAction)) {
+      lines.push(`  (${approvalNote(approval.nonProduction)})`);
+    }
     if (p.changes.length === 0) lines.push("  no changes");
     else lines.push(...p.changes.map(describe3));
   }
@@ -31529,6 +31538,23 @@ function checkSameFlags(files) {
     );
   }
   return problems;
+}
+var parseList = (value) => value.split(",").map((e) => e.trim()).filter(Boolean);
+function checkNonProduction(list, environments) {
+  if (list.length === 0) return "The non-production list is empty; give at least one environment name.";
+  const known = new Set(environments.map((e) => e.toLowerCase()));
+  const missing = list.filter((n) => !known.has(n.toLowerCase()));
+  const prodLike = list.filter(isProduction);
+  const problems = [];
+  if (missing.length > 0) {
+    problems.push(
+      `No flag file for non-production environment(s) ${missing.join(", ")}: both apply jobs would fail after merge. Fix the workflows' lists or the flag files' environment names.`
+    );
+  }
+  if (prodLike.length > 0) {
+    problems.push(`${prodLike.join(", ")} looks like production, so it must not be in the non-production list (it would apply without approval).`);
+  }
+  return problems.join(" ");
 }
 
 // src/state.ts
@@ -31841,10 +31867,13 @@ var YAML_WORDS = /^(null|true|false|yes|no|on|off|y|n|~)$/i;
 var yamlValue = (s) => /^[A-Za-z][A-Za-z0-9_.-]*$/.test(s) && !YAML_WORDS.test(s) ? s : JSON.stringify(s);
 function customize(template, opts) {
   let s = template.replace(/^# Copy to \.github\/workflows\/ in the repo that holds your flag files\.\n/, "# Written by flagops init.\n");
-  if (opts.branch !== "main") s = s.replace(/^(\s+branches:) \[main\]$/gm, (_, key) => `${key} [${yamlValue(opts.branch)}]`);
+  if (opts.branch !== "main") {
+    s = s.replace(/^(\s+branches:) \[main\]$/gm, (_, key) => `${key} [${yamlValue(opts.branch)}]`);
+    s = s.replace(/^((?:.*?[ \t])??#)(.*)$/gm, (_, head, comment) => head + comment.replace(/\bmain\b/g, () => opts.branch));
+  }
   const list = opts.nonProduction.join(", ");
   if (list !== "Development, Staging") {
-    s = s.replace(/^(\s+(?:skip-)?environments:) Development, Staging\b/gm, (_, key) => `${key} ${yamlValue(list)}`);
+    s = s.replace(/^(\s+(?:(?:skip-)?environments|non-production):) Development, Staging\b/gm, (_, key) => `${key} ${yamlValue(list)}`);
   }
   if (opts.dir !== "flags") {
     s = s.replace(/"flags\/\*\*"/g, () => JSON.stringify(`${opts.dir}/**`));
@@ -31942,7 +31971,7 @@ function checklist(opts, repo) {
     `4. A ruleset on ${opts.branch} (${repo ? `${settings}/rules` : "Settings -> Rules"}): require a pull request, the "validate" check, and code owner review for /.github/ (init wrote .github/CODEOWNERS if it could tell your GitHub owner; commit it).`,
     `5. Export your flags and commit them: flagops pull --dir ${opts.dir}`,
     "",
-    `The apply workflow applies ${opts.nonProduction.join(", ")} without approval and every other environment after a reviewer approves. To change that list, edit both jobs (or run init again with --non-production --force).`,
+    `The apply workflow applies ${opts.nonProduction.join(", ")} without approval and every other environment after a reviewer approves. To change that list, edit both jobs and the non-production line in the plan and validate workflows (or run init again with --non-production --force).`,
     "GitHub plans: in private repositories, environments need GitHub Pro, Team or Enterprise, and required reviewers need Enterprise. On GitHub Free, use a public repository."
   ].join("\n");
 }
@@ -32390,13 +32419,23 @@ async function readSource(project) {
   const fs2 = client();
   return adminSource(fs2, (await resolveProject(fs2, project)).id);
 }
-program2.command("validate").description("Check the flag files without connecting to Flagsmith (no API key needed)").option("-d, --dir <dir>", "folder with the flag files", "flags").action(async (opts) => {
+var NON_PRODUCTION_HELP = "comma-separated environments the apply workflow applies without approval; each must have a flag file, and plan warns that every other one waits for a reviewer";
+function nonProductionList(value, files) {
+  if (value === void 0) return void 0;
+  const list = parseList(value);
+  const problem = checkNonProduction(list, files.map((f) => f.environment));
+  if (problem) throw new Error(problem);
+  return list;
+}
+program2.command("validate").description("Check the flag files without connecting to Flagsmith (no API key needed)").option("-d, --dir <dir>", "folder with the flag files", "flags").option("--non-production <names>", NON_PRODUCTION_HELP).action(async (opts) => {
   const files = await readFlagFiles(opts.dir);
+  nonProductionList(opts.nonProduction, files);
   const flags = new Set(files.flatMap((f) => Object.keys(f.flags))).size;
   console.log(`OK: ${files.length} environment file${files.length === 1 ? "" : "s"}, ${flags} flag${flags === 1 ? "" : "s"} each.`);
 });
-program2.command("plan").description("Show what apply would change, without changing anything").option("-p, --project <id-or-name>", "Flagsmith project").option("-d, --dir <dir>", "folder with the flag files", "flags").option("-e, --env <name>", "only this environment (repeat for more)", collect).option("--skip-env <name>", "leave this environment out (repeat for more)", collect).option("-f, --format <format>", "text or markdown", "text").option("-o, --out <file>", "also write the plan to this file").option("--code <dir>", "folder to search for code that uses changed flags", ".").option("--no-code", "don't search the code").action(async (opts) => {
+program2.command("plan").description("Show what apply would change, without changing anything").option("-p, --project <id-or-name>", "Flagsmith project").option("-d, --dir <dir>", "folder with the flag files", "flags").option("-e, --env <name>", "only this environment (repeat for more)", collect).option("--skip-env <name>", "leave this environment out (repeat for more)", collect).option("-f, --format <format>", "text or markdown", "text").option("-o, --out <file>", "also write the plan to this file").option("--code <dir>", "folder to search for code that uses changed flags", ".").option("--no-code", "don't search the code").option("--non-production <names>", NON_PRODUCTION_HELP).action(async (opts) => {
   if (!["text", "markdown"].includes(opts.format)) throw new Error(`--format must be text or markdown`);
+  const nonProduction = opts.nonProduction === void 0 ? void 0 : nonProductionList(opts.nonProduction, await readFlagFiles(opts.dir));
   const source = await readSource(opts.project);
   const plans = await buildPlans(source, opts.dir, opts.env, opts.skipEnv);
   const refs = opts.code === false ? void 0 : await findReferences(opts.code, changedFlags(plans), [opts.dir]);
@@ -32406,7 +32445,7 @@ program2.command("plan").description("Show what apply would change, without chan
   if (mv.length > 0) {
     notes.push(multivariateNote(mv));
   }
-  const output2 = opts.format === "markdown" ? formatPlanMarkdown(plans, refs, notes) : formatPlan(plans, refs);
+  const output2 = opts.format === "markdown" ? formatPlanMarkdown(plans, refs, notes, nonProduction) : formatPlan(plans, refs, { nonProduction });
   console.log(output2);
   if (opts.out) await (0, import_promises4.writeFile)(opts.out, output2, "utf8");
 });

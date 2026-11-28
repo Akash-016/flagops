@@ -25,3 +25,4 @@ jobs:
       - uses: Akash-016/flagops@v1
         with:
           command: validate
+          non-production: Development, Staging # the same list as in flagops-apply.yml

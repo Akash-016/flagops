@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { checkSameFlags, type NamedFlagFile } from "./validate.js";
+import { checkNonProduction, checkSameFlags, parseList, type NamedFlagFile } from "./validate.js";
 
 const named = (source: string, flags: string[]): NamedFlagFile => ({
   source,
@@ -35,5 +35,36 @@ describe("checkSameFlags", () => {
     const b = named("production.yaml", ["old"]);
     b.file.flags.old = { archived: true, enabled: false, value: null };
     expect(checkSameFlags([a, b])[0]).toContain('"old" is marked archived in production.yaml but not in the other files');
+  });
+});
+
+describe("checkNonProduction", () => {
+  const envs = ["Development", "Stage", "Production"];
+
+  it("passes when every name has a flag file, in any case", () => {
+    expect(checkNonProduction(["development", "Stage"], envs)).toBe("");
+  });
+
+  it("names the missing ones and says both apply jobs would fail", () => {
+    const problem = checkNonProduction(["Development", "Staging", "QA"], envs);
+    expect(problem).toContain("No flag file for non-production environment(s) Staging, QA");
+    expect(problem).toContain("both apply jobs would fail after merge");
+    expect(problem).not.toContain("\n"); // one line: the failed-plan comment shows the first line
+  });
+
+  it("refuses a production-like name, even one with a flag file", () => {
+    const problem = checkNonProduction(["Development", "Production"], envs);
+    expect(problem).toContain("Production looks like production");
+    expect(problem).not.toContain("No flag file");
+  });
+
+  it("refuses an empty list", () => {
+    expect(checkNonProduction(parseList(" , "), envs)).toContain("empty");
+  });
+});
+
+describe("parseList", () => {
+  it("splits on commas only, so names may hold spaces", () => {
+    expect(parseList(" Development, Production EU ,,")).toEqual(["Development", "Production EU"]);
   });
 });

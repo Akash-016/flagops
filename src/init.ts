@@ -23,11 +23,17 @@ const yamlValue = (s: string) => (/^[A-Za-z][A-Za-z0-9_.-]*$/.test(s) && !YAML_W
 
 export function customize(template: string, opts: InitOptions): string {
   let s = template.replace(/^# Copy to \.github\/workflows\/ in the repo that holds your flag files\.\n/, "# Written by flagops init.\n");
-  if (opts.branch !== "main") s = s.replace(/^(\s+branches:) \[main\]$/gm, (_, key: string) => `${key} [${yamlValue(opts.branch)}]`);
+  if (opts.branch !== "main") {
+    s = s.replace(/^(\s+branches:) \[main\]$/gm, (_, key: string) => `${key} [${yamlValue(opts.branch)}]`);
+    // The comments name the branch too. Only in comments (a "#" at the start of a line or
+    // after a space), and only "main" as a whole word, not "remain" or "maintainer".
+    s = s.replace(/^((?:.*?[ \t])??#)(.*)$/gm, (_, head: string, comment: string) => head + comment.replace(/\bmain\b/g, () => opts.branch));
+  }
   const list = opts.nonProduction.join(", ");
   if (list !== "Development, Staging") {
-    // The same list in both jobs: applied by one, left out by the other.
-    s = s.replace(/^(\s+(?:skip-)?environments:) Development, Staging\b/gm, (_, key: string) => `${key} ${yamlValue(list)}`);
+    // The same list in both apply jobs (applied by one, left out by the other), and in the
+    // plan and validate checks.
+    s = s.replace(/^(\s+(?:(?:skip-)?environments|non-production):) Development, Staging\b/gm, (_, key: string) => `${key} ${yamlValue(list)}`);
   }
   if (opts.dir !== "flags") {
     s = s.replace(/"flags\/\*\*"/g, () => JSON.stringify(`${opts.dir}/**`));
@@ -151,7 +157,7 @@ export function checklist(opts: InitOptions, repo?: string): string {
     `4. A ruleset on ${opts.branch} (${repo ? `${settings}/rules` : "Settings -> Rules"}): require a pull request, the "validate" check, and code owner review for /.github/ (init wrote .github/CODEOWNERS if it could tell your GitHub owner; commit it).`,
     `5. Export your flags and commit them: flagops pull --dir ${opts.dir}`,
     "",
-    `The apply workflow applies ${opts.nonProduction.join(", ")} without approval and every other environment after a reviewer approves. To change that list, edit both jobs (or run init again with --non-production --force).`,
+    `The apply workflow applies ${opts.nonProduction.join(", ")} without approval and every other environment after a reviewer approves. To change that list, edit both jobs and the non-production line in the plan and validate workflows (or run init again with --non-production --force).`,
     "GitHub plans: in private repositories, environments need GitHub Pro, Team or Enterprise, and required reviewers need Enterprise. On GitHub Free, use a public repository.",
   ].join("\n");
 }

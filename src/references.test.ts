@@ -36,3 +36,18 @@ describe("formatReferences", () => {
     expect(formatReferences([])).toBe("not found in code");
   });
 });
+
+describe("findReferences in dotenv files", () => {
+  it("searches .env and .env.* files, which have no code extension", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "flagops-refs-env-"));
+    try {
+      for (const name of [".env", ".env.local", ".env.production", "app.env", ".envrc", "env.local", "my.env.txt"]) {
+        await writeFile(path.join(dir, name), "FEATURE=checkout_v2\n");
+      }
+      const found = await findReferences(dir, ["checkout_v2"]);
+      expect(found.get("checkout_v2")!.map((r) => r.file)).toEqual([".env", ".env.local", ".env.production", "app.env"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
