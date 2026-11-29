@@ -36,6 +36,7 @@ flowchart LR
 The [demo repo](https://github.com/Akash-016/flagops-demo) runs FlagOps against a real self-hosted Flagsmith:
 
 - On v1.6.0: [a pull request changing Staging and Production](https://github.com/Akash-016/flagops-demo/pull/19), whose plan comment marks Production as waiting for approval, and [its apply run](https://github.com/Akash-016/flagops-demo/actions/runs/46209856182): Staging updated at once, Production in its own job behind the approval.
+- Variant weights (v1.6.0): [a pull request A/B testing the seat map theme](https://github.com/Akash-016/flagops-demo/pull/20) with different weights per environment, [its apply run](https://github.com/Akash-016/flagops-demo/actions/runs/46236641319), and [the drift issue](https://github.com/Akash-016/flagops-demo/issues/21) opened when a weight was changed in the dashboard, closed by itself after `flagops apply` put it back.
 - [Pull request turning on a flag in production](https://github.com/Akash-016/flagops-demo/pull/3), with the plan comment.
 - [The apply run](https://github.com/Akash-016/flagops-demo/actions/runs/45822896350) for that merge. Development and Staging updated at once, and Production waited in its own job until the maintainer approved it (self-review was still allowed then; see the demo README).
 - [A drift issue](https://github.com/Akash-016/flagops-demo/issues/2) FlagOps opened after a dashboard edit, and closed by itself once Git and Flagsmith matched again.
