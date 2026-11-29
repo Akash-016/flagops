@@ -19,13 +19,13 @@ The long version of the [quick start](../README.md#quick-start). Setting up GitH
 Install the CLI once (Node 20 or later):
 
 ```bash
-npm install -g github:Akash-016/flagops#v1
-flagops --help
+npm install -g https://github.com/Akash-016/flagops/archive/refs/tags/v1.tar.gz
+flagops --version
 ```
 
-npm fetches the package with git. If the install hangs, or fails with exit code 128, git is probably waiting for a login it can't show. Run it again with `GIT_TERMINAL_PROMPT=0` so git fails at once with its real error, and check that `git ls-remote https://github.com/Akash-016/flagops.git` works without a password.
+This installs the latest v1 release from GitHub's release archive, with no git needed. To pin one release, use its tag, for example `.../archive/refs/tags/v1.6.1.tar.gz`. Don't use `npm install -g github:Akash-016/flagops#v1`: npm 10 installs a global git package as a link to a temporary clone, deletes the clone, and `flagops` then fails with "Cannot find module ... dist/cli.cjs".
 
-You can also run each command as `npx github:Akash-016/flagops#v1 <command>` without installing, but npx goes back to GitHub through git on every run, so each command is slower and can hit the same prompt.
+You can also run each command as `npx https://github.com/Akash-016/flagops/archive/refs/tags/v1.tar.gz <command>` without installing, but npx downloads it again on every run.
 
 ## Start self-hosted Flagsmith
 

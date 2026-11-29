@@ -55,9 +55,9 @@ The [demo repo](https://github.com/Akash-016/flagops-demo) runs FlagOps against 
 
 Run steps 2 to 5 at the top of the repository that will hold your `flags/` folder.
 
-1. Install the CLI once (if it hangs or exits with 128, see [Install](docs/setup-github.md#install)):
+1. Install the CLI once (Node 20 or later; see [Install](docs/setup-github.md#install)):
    ```bash
-   npm install -g github:Akash-016/flagops#v1
+   npm install -g https://github.com/Akash-016/flagops/archive/refs/tags/v1.tar.gz
    ```
 2. Create `.env` (FlagOps reads it from the current folder only, never in GitHub Actions; `init` adds it to `.gitignore`):
    ```bash
