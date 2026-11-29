@@ -10987,12 +10987,16 @@ async function fetchWithRetry(url2, init) {
         return res;
       }
     } catch (err) {
-      if (method !== "GET" || attempt === 3) {
-        const e = err;
+      const e = err;
+      const dropped = ["ECONNRESET", "UND_ERR_SOCKET", "EPIPE"].includes(e.cause?.code ?? "");
+      const repeatable = method === "GET" || dropped && (method === "PATCH" || method === "PUT") && attempt === 1;
+      if (!repeatable || attempt === 3) {
         const cause = e.cause?.code ?? e.cause?.message;
         const reason = e.name === "TimeoutError" ? `no answer in ${TIMEOUT_MS / 1e3} s` : cause ? `${e.message} (${cause})` : e.message;
-        throw new Error(`Flagsmith ${method} ${url2} failed: ${reason}`);
+        const hint = method === "GET" ? "" : " The change may or may not have been made: run flagops plan to see what is left, then apply again.";
+        throw new Error(`Flagsmith ${method} ${url2} failed: ${reason}.${hint}`);
       }
+      if (method !== "GET") wait = 500;
     }
     await new Promise((r) => setTimeout(r, wait));
   }
@@ -32278,6 +32282,7 @@ function environment(gh, repo, name, branch, reviewerIds, blockAdminBypass, remo
     }
   }
 }
+var GITHUB_ACTIONS_APP_ID = 15368;
 function rulesetBody(approvals, codeOwnerReview2 = true) {
   return {
     name: RULESET_NAME,
@@ -32293,13 +32298,15 @@ function rulesetBody(approvals, codeOwnerReview2 = true) {
           required_approving_review_count: approvals,
           dismiss_stale_reviews_on_push: true,
           require_code_owner_review: codeOwnerReview2,
-          require_last_push_approval: false,
+          // Team mode: whoever pushed last can't be the one who approves, so a reviewer can't
+          // approve and then slip in one more commit.
+          require_last_push_approval: codeOwnerReview2,
           required_review_thread_resolution: false
         }
       },
       {
         type: "required_status_checks",
-        parameters: { strict_required_status_checks_policy: false, required_status_checks: [{ context: "validate" }] }
+        parameters: { strict_required_status_checks_policy: false, required_status_checks: [{ context: "validate", integration_id: GITHUB_ACTIONS_APP_ID }] }
       }
     ]
   };
@@ -32543,7 +32550,15 @@ for (const method of ["log", "error"]) {
   console[method] = (...args) => write(...args.map((a) => typeof a === "string" ? guardOutput(a) : a));
 }
 var program2 = new Command();
-program2.name("flagops").description("Manage Flagsmith flags like code: every change reviewed in a pull request.");
+function packageVersion() {
+  try {
+    const dir = typeof __dirname === "string" ? __dirname : ".";
+    return JSON.parse((0, import_node_fs2.readFileSync)(import_node_path5.default.join(dir, "..", "package.json"), "utf8")).version ?? "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+program2.name("flagops").description("Manage Flagsmith flags like code: every change reviewed in a pull request.").version(packageVersion(), "-V, --version");
 function client() {
   const { apiUrl, adminKey } = getConfig();
   return new FlagsmithClient(apiUrl, adminKey);

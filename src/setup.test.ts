@@ -164,7 +164,10 @@ describe("setup-github", () => {
     );
     runSetup(steps, () => {});
     const pr = body(calls.find((c) => c.args[5] === "repos/o/r/rulesets" && c.args[2] === "POST")!).rules[2];
-    expect(pr.parameters).toMatchObject({ required_approving_review_count: 1, require_code_owner_review: true });
+    expect(pr.parameters).toMatchObject({ required_approving_review_count: 1, require_code_owner_review: true, require_last_push_approval: true });
+    // Only the GitHub Actions run can satisfy the check, not a status anyone posts by hand.
+    const checks = body(calls.find((c) => c.args[5] === "repos/o/r/rulesets" && c.args[2] === "POST")!).rules[3];
+    expect(checks.parameters.required_status_checks).toEqual([{ context: "validate", integration_id: 15368 }]);
   });
 
   it("doesn't lock out a solo maintainer", () => {
@@ -176,7 +179,7 @@ describe("setup-github", () => {
     );
     expect(runSetup(steps, () => {})).toEqual({ done: 5 });
     const pr = body(calls.find((c) => c.args[5] === "repos/o/r/rulesets" && c.args[2] === "POST")!).rules[2];
-    expect(pr.parameters).toMatchObject({ required_approving_review_count: 0, require_code_owner_review: false });
+    expect(pr.parameters).toMatchObject({ required_approving_review_count: 0, require_code_owner_review: false, require_last_push_approval: false });
     const prod = calls.find((c) => c.args[2] === "PUT" && c.args[5] === "repos/o/r/environments/production")!;
     expect(body(prod).can_admins_bypass).toBe(true); // solo: bypass stays on, so the owner can always release Production
   });

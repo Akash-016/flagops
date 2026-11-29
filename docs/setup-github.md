@@ -102,7 +102,7 @@ It shows its plan and asks before it changes anything on GitHub. With `--create-
 - the variable and both secrets;
 - both environments, limited to the repository's default branch;
 - the production reviewers, with self-review blocked;
-- a ruleset on the default branch (see [Solo or team](#solo-or-team) for what it requires).
+- a ruleset on the default branch (see [Solo or team](#solo-or-team) for what it requires), with `validate` as a required check that only GitHub Actions can pass, so a commit status someone posts by hand doesn't count.
 
 It also removes deployment branch policies other than the default branch from both environments, and names them in the plan; if it can't read them, the plan says so and it removes none.
 
@@ -125,6 +125,7 @@ Left for you: run `init` first if you haven't (for `CODEOWNERS`), then open a pu
 |---|---|---|
 | Approvals on the default branch | 0 by default | 1 (`--approvals` changes the number; `--approvals 0` turns review off, with a note) |
 | Code owner review | Off | On (off with `--approvals 0`) |
+| Approval of the last push by someone else | Off | On (off with `--approvals 0`) |
 | Admin bypass on Production | On | On, unless a `--reviewer` other than you can approve; then off |
 | CODEOWNERS check | Skipped (no code owner review) | Warns if you are the only owner of the apply workflow, of CODEOWNERS, or of other files |
 

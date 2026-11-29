@@ -158,6 +158,10 @@ function environment(
   }
 }
 
+// The GitHub Actions app. Tying the required check to it means a commit status named "validate"
+// posted by anyone else (a writer with a token, another app) can't stand in for the real run.
+export const GITHUB_ACTIONS_APP_ID = 15368;
+
 export function rulesetBody(approvals: number, codeOwnerReview = true) {
   return {
     name: RULESET_NAME,
@@ -173,13 +177,15 @@ export function rulesetBody(approvals: number, codeOwnerReview = true) {
           required_approving_review_count: approvals,
           dismiss_stale_reviews_on_push: true,
           require_code_owner_review: codeOwnerReview,
-          require_last_push_approval: false,
+          // Team mode: whoever pushed last can't be the one who approves, so a reviewer can't
+          // approve and then slip in one more commit.
+          require_last_push_approval: codeOwnerReview,
           required_review_thread_resolution: false,
         },
       },
       {
         type: "required_status_checks",
-        parameters: { strict_required_status_checks_policy: false, required_status_checks: [{ context: "validate" }] },
+        parameters: { strict_required_status_checks_policy: false, required_status_checks: [{ context: "validate", integration_id: GITHUB_ACTIONS_APP_ID }] },
       },
     ],
   };

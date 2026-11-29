@@ -40,9 +40,20 @@ for (const method of ["log", "error"] as const) {
 
 const program = new Command();
 
+// The version from package.json, next to dist/ in the installed package and the Action.
+function packageVersion(): string {
+  try {
+    const dir = typeof __dirname === "string" ? __dirname : ".";
+    return (JSON.parse(readFileSync(path.join(dir, "..", "package.json"), "utf8")) as { version?: string }).version ?? "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
 program
   .name("flagops")
-  .description("Manage Flagsmith flags like code: every change reviewed in a pull request.");
+  .description("Manage Flagsmith flags like code: every change reviewed in a pull request.")
+  .version(packageVersion(), "-V, --version");
 
 function client(): FlagsmithClient {
   const { apiUrl, adminKey } = getConfig();

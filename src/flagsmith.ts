@@ -134,9 +134,10 @@ const timeoutSetting = Number(process.env.FLAGSMITH_TIMEOUT);
 const TIMEOUT_MS = (Number.isFinite(timeoutSetting) && timeoutSetting >= 1 && timeoutSetting <= 3600 ? timeoutSetting : 30) * 1000;
 
 // GETs are safe to repeat, so a slow or briefly failing Flagsmith gets two more tries.
-// Writes are not retried after a timeout or 5xx: the change may still have happened.
+// Writes are not retried after a timeout or 5xx: the change may still have happened. A PATCH
+// or PUT whose connection was dropped gets one more try.
 // A 429 (rate limited) means nothing happened, so any request waits and tries again.
-async function fetchWithRetry(url: string, init: RequestInit): Promise<Response> {
+export async function fetchWithRetry(url: string, init: RequestInit): Promise<Response> {
   const method = init.method ?? "GET";
   for (let attempt = 1; ; attempt++) {
     let wait = attempt * 2000;
@@ -148,12 +149,18 @@ async function fetchWithRetry(url: string, init: RequestInit): Promise<Response>
         return res;
       }
     } catch (err) {
-      if (method !== "GET" || attempt === 3) {
-        const e = err as Error & { cause?: { message?: string; code?: string } };
+      const e = err as Error & { cause?: { message?: string; code?: string } };
+      // A connection Flagsmith closed (a keep-alive race): PATCH and PUT set the same state
+      // again, so one more try is safe. POST and DELETE are not repeated.
+      const dropped = ["ECONNRESET", "UND_ERR_SOCKET", "EPIPE"].includes(e.cause?.code ?? "");
+      const repeatable = method === "GET" || (dropped && (method === "PATCH" || method === "PUT") && attempt === 1);
+      if (!repeatable || attempt === 3) {
         const cause = e.cause?.code ?? e.cause?.message;
         const reason = e.name === "TimeoutError" ? `no answer in ${TIMEOUT_MS / 1000} s` : cause ? `${e.message} (${cause})` : e.message;
-        throw new Error(`Flagsmith ${method} ${url} failed: ${reason}`);
+        const hint = method === "GET" ? "" : " The change may or may not have been made: run flagops plan to see what is left, then apply again.";
+        throw new Error(`Flagsmith ${method} ${url} failed: ${reason}.${hint}`);
       }
+      if (method !== "GET") wait = 500;
     }
     await new Promise((r) => setTimeout(r, wait));
   }

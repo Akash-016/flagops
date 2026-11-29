@@ -17,7 +17,7 @@ flowchart LR
   PR["Pull request edits flags/*.yaml"] --> Plan["validate + plan: comment on the PR"]
   Plan --> Merge["Review and merge"]
   Merge --> NonProd["apply: Development, Staging"]
-  Merge --> Wait["Production waits for a reviewer"] --> Prod["apply: Production"]
+  NonProd --> Wait["Production waits for a reviewer"] --> Prod["apply: Production"]
   Dash["Edit in the dashboard"] --> Drift["Scheduled drift check: opens an issue"]
 ```
 
