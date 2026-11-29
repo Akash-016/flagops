@@ -64,6 +64,7 @@ Run steps 2 to 5 at the top of the repository that will hold your `flags/` folde
    FLAGSMITH_API_URL=http://localhost:8000/api/v1
    FLAGSMITH_ADMIN_KEY=your-key
    ```
+   `localhost` is fine for the commands on your machine, but GitHub's runners can't reach it: for the workflows, Flagsmith needs a public address or a self-hosted runner. `setup-github` warns if the address is local or private.
 3. Export your flags, one file per environment, and try a change locally:
    ```bash
    flagops pull                # flags/development.yaml, flags/production.yaml, ...

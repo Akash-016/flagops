@@ -287,6 +287,12 @@ describe("missing flag files in drift", () => {
     return dir;
   }
 
+  it("refuses two Flagsmith environments with the same name, instead of picking one", async () => {
+    await expect(buildPlans(source(["Staging", "staging", "Production"]), await dirWith(["Staging", "Production"]))).rejects.toThrow(
+      'Flagsmith has 2 environments named "Staging" ("Staging", "staging", ignoring case)',
+    );
+  });
+
   it("reports a Flagsmith environment with no flag file as drift", async () => {
     const dir = await dirWith(["Production"]);
     const plans = await buildPlans(source(["production", "Stage"]), dir, undefined, undefined, true);

@@ -31884,7 +31884,13 @@ async function buildPlans(source, dir, onlyEnvs, skipEnvs, missingFiles = false)
   const plans = [];
   const variantNames = [];
   for (const file2 of files) {
-    const env = environments.find((e) => e.name.toLowerCase() === file2.environment.toLowerCase());
+    const matches = environments.filter((e) => e.name.toLowerCase() === file2.environment.toLowerCase());
+    if (matches.length > 1) {
+      throw new Error(
+        `Flagsmith has ${matches.length} environments named "${file2.environment}" (${matches.map((e) => `"${e.name}"`).join(", ")}, ignoring case), so the flag file for ${file2.environment} could mean either. Rename one in Flagsmith.`
+      );
+    }
+    const env = matches[0];
     if (!env) {
       plans.push({
         environment: file2.environment,
@@ -32363,6 +32369,19 @@ function workflowPermissionSteps(gh, repo, notes) {
   }
   return steps;
 }
+function privateAddressWarning(apiUrl) {
+  let host;
+  try {
+    host = new URL(apiUrl).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  } catch {
+    return void 0;
+  }
+  const v4 = host.match(/^(\d+)\.(\d+)\.\d+\.\d+$/);
+  const [a, b] = v4 ? [Number(v4[1]), Number(v4[2])] : [NaN, NaN];
+  const isPrivate = host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host === "host.docker.internal" || host === "::1" || host === "0.0.0.0" || /^f[cd]/.test(host) || /^fe80:/.test(host) || a === 127 || a === 10 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168 || a === 169 && b === 254 || !host.includes(".") && !host.includes(":");
+  if (!isPrivate) return void 0;
+  return `${apiUrl} is a local or private address. GitHub's own runners (runs-on: ubuntu-latest in the workflows) can't reach it, so plan, apply and drift would fail. Either run the workflows on a self-hosted runner that can reach Flagsmith (change runs-on in the four workflow files), or give Flagsmith a public HTTPS address and run setup-github again with that FLAGSMITH_API_URL.`;
+}
 function planSetup(gh, o, notes = []) {
   const reviewerIds = () => o.reviewers.map((login) => api(gh, "GET", `users/${login}`).id);
   const branch = defaultBranch(gh, o.repo);
@@ -32630,9 +32649,6 @@ program2.command("setup-github").description("Set up the GitHub side for this re
   } else if (environmentKeys.length === 0) {
     throw new Error("No read-only keys: set FLAGSMITH_ENVIRONMENT_KEYS, or add --create-keys to create them in Flagsmith.");
   }
-  if (/\/\/(localhost|127\.|\[::1\])/.test(apiUrl)) {
-    console.log(`Note: ${apiUrl} is only reachable from this machine. GitHub's own runners need a public address, or use a self-hosted runner.`);
-  }
   const reviewers = (opts.reviewer ?? []).map((r) => r.replace(/^@/, ""));
   const me = realGh(["api", "user", "--jq", ".login"]).stdout.trim();
   if (!me) throw new Error("Couldn't read your GitHub login (gh api user). Check gh auth status and try again.");
@@ -32647,6 +32663,9 @@ program2.command("setup-github").description("Set up the GitHub side for this re
   const planNotes = [];
   const steps = planSetup(realGh, { repo, apiUrl, adminKey, environmentKeys, reviewers, approvals, blockAdminBypass, solo }, planNotes);
   for (const note of planNotes) console.log(`Note: ${note}`);
+  const unreachable = privateAddressWarning(apiUrl);
+  if (unreachable) console.log(`
+Warning: ${unreachable}`);
   console.log(`
 Plan for ${repo}:`);
   for (const step of steps) console.log(`  - ${step.title}`);
