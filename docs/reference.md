@@ -118,7 +118,7 @@ Percentages run from 0 to 100, decimals allowed, and add up to 100 at most. An o
 ## GitHub Action
 
 ```yaml
-- uses: Akash-016/flagops@<sha> # v1.5.1
+- uses: Akash-016/flagops@<sha> # v1.6.0
   with:
     command: plan            # validate, plan, apply or drift
     api-url: ${{ vars.FLAGSMITH_API_URL }}
@@ -140,7 +140,7 @@ Percentages run from 0 to 100, decimals allowed, and add up to 100 at most. An o
 
 `plan` and `drift` also accept `admin-key` if you don't set `environment-keys`, but then a pull request workflow holds the admin key.
 
-The example workflows pin a commit (`Akash-016/flagops@<sha> # v1.5.1`, and `actions/checkout@<sha> # v5`); update it on purpose, like any other dependency. `@v1` also works and moves to each compatible release.
+The example workflows pin a commit (`Akash-016/flagops@<sha> # v1.6.0`, and `actions/checkout@<sha> # v5`); update it on purpose, like any other dependency. `@v1` also works and moves to each compatible release.
 
 The Action is a prebuilt bundle (`dist/`), so it installs no packages; it only sets up Node. CI runs `validate`, `plan`, `drift` and `apply` through the Action on Linux against Flagsmith in Docker; the demo runs it on a Windows self-hosted runner.
 
