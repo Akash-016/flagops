@@ -306,7 +306,13 @@ export async function buildPlans(
   const plans: PlannedEnvironment[] = [];
   const variantNames: string[] = [];
   for (const file of files) {
-    const env = environments.find((e) => e.name.toLowerCase() === file.environment.toLowerCase());
+    const matches = environments.filter((e) => e.name.toLowerCase() === file.environment.toLowerCase());
+    if (matches.length > 1) {
+      throw new Error(
+        `Flagsmith has ${matches.length} environments named "${file.environment}" (${matches.map((e) => `"${e.name}"`).join(", ")}, ignoring case), so the flag file for ${file.environment} could mean either. Rename one in Flagsmith.`,
+      );
+    }
+    const env = matches[0];
     if (!env) {
       // Report it as drift for this environment and go on with the others.
       plans.push({

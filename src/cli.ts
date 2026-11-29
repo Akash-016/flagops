@@ -29,7 +29,7 @@ import { applyPlans } from "./apply.js";
 import { productionRefusal } from "./guards.js";
 import { checklist, githubRepo, pickNonProduction, writeRepoFiles, writeWorkflows } from "./init.js";
 import { fileURLToPath } from "node:url";
-import { codeOwnerReview, codeownersOnlyMe, ensureServerKeys, findCodeowners, otherWriters, planSetup, realGh, reviewMode, runSetup } from "./setup.js";
+import { codeOwnerReview, codeownersOnlyMe, ensureServerKeys, findCodeowners, otherWriters, planSetup, realGh, reviewMode, runSetup, privateAddressWarning } from "./setup.js";
 import { spawnSync } from "node:child_process";
 import { checkNonProduction, onceList, parseList } from "./validate.js";
 
@@ -149,9 +149,6 @@ program
     } else if (environmentKeys.length === 0) {
       throw new Error("No read-only keys: set FLAGSMITH_ENVIRONMENT_KEYS, or add --create-keys to create them in Flagsmith.");
     }
-    if (/\/\/(localhost|127\.|\[::1\])/.test(apiUrl)) {
-      console.log(`Note: ${apiUrl} is only reachable from this machine. GitHub's own runners need a public address, or use a self-hosted runner.`);
-    }
 
     // "@bob" and "bob" are the same reviewer; strip "@" once so no lookup or note sees it.
     const reviewers = (opts.reviewer ?? []).map((r) => r.replace(/^@/, ""));
@@ -170,6 +167,8 @@ program
     const planNotes: string[] = [];
     const steps = planSetup(realGh, { repo, apiUrl, adminKey, environmentKeys, reviewers, approvals, blockAdminBypass, solo }, planNotes);
     for (const note of planNotes) console.log(`Note: ${note}`);
+    const unreachable = privateAddressWarning(apiUrl);
+    if (unreachable) console.log(`\nWarning: ${unreachable}`);
     console.log(`\nPlan for ${repo}:`);
     for (const step of steps) console.log(`  - ${step.title}`);
     // The local CODEOWNERS only matters when this folder is the repository being set up. GitHub

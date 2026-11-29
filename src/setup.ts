@@ -265,6 +265,30 @@ export function workflowPermissionSteps(gh: Gh, repo: string, notes: string[]): 
   return steps;
 }
 
+// GitHub's own runners (ubuntu-latest in the example workflows) can only reach a public address.
+// Returns a warning for a local or private one (localhost, 127.x, 10.x, 172.16-31.x, 192.168.x,
+// link-local, *.local, host.docker.internal, a name without a dot), else undefined.
+export function privateAddressWarning(apiUrl: string): string | undefined {
+  let host: string;
+  try {
+    host = new URL(apiUrl).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  } catch {
+    return undefined;
+  }
+  const v4 = host.match(/^(\d+)\.(\d+)\.\d+\.\d+$/);
+  const [a, b] = v4 ? [Number(v4[1]), Number(v4[2])] : [NaN, NaN];
+  const isPrivate =
+    host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host === "host.docker.internal" ||
+    host === "::1" || host === "0.0.0.0" || /^f[cd]/.test(host) || /^fe80:/.test(host) ||
+    a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) ||
+    (!host.includes(".") && !host.includes(":"));
+  if (!isPrivate) return undefined;
+  return (
+    `${apiUrl} is a local or private address. GitHub's own runners (runs-on: ubuntu-latest in the workflows) can't reach it, so plan, apply and drift would fail. ` +
+    "Either run the workflows on a self-hosted runner that can reach Flagsmith (change runs-on in the four workflow files), or give Flagsmith a public HTTPS address and run setup-github again with that FLAGSMITH_API_URL."
+  );
+}
+
 // Notes (things to check by hand) go into `notes`.
 export function planSetup(gh: Gh, o: SetupOptions, notes: string[] = []): Step[] {
   const reviewerIds = () => o.reviewers.map((login) => api<{ id: number }>(gh, "GET", `users/${login}`).id);

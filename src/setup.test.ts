@@ -17,6 +17,7 @@ import {
   type Gh,
   type KeyClient,
   type SetupOptions,
+  privateAddressWarning,
 } from "./setup.js";
 
 const options: SetupOptions = {
@@ -168,6 +169,25 @@ describe("setup-github", () => {
     // Only the GitHub Actions run can satisfy the check, not a status anyone posts by hand.
     const checks = body(calls.find((c) => c.args[5] === "repos/o/r/rulesets" && c.args[2] === "POST")!).rules[3];
     expect(checks.parameters.required_status_checks).toEqual([{ context: "validate", integration_id: 15368 }]);
+  });
+
+  it("warns when GitHub's runners can't reach the Flagsmith address", () => {
+    for (const url of [
+      "http://localhost:8000/api/v1",
+      "http://127.0.0.1:8000/api/v1",
+      "http://[::1]:8000/api/v1",
+      "http://10.1.2.3/api/v1",
+      "http://172.20.0.5/api/v1",
+      "http://192.168.1.10:8000/api/v1",
+      "http://flagsmith.local/api/v1",
+      "http://host.docker.internal:8000/api/v1",
+      "http://flagsmith:8000/api/v1",
+    ]) {
+      expect(privateAddressWarning(url), url).toMatch(/local or private address.*self-hosted runner/);
+    }
+    for (const url of ["https://flags.example.com/api/v1", "https://172.32.0.1/api/v1", "https://api.flagsmith.com/api/v1"]) {
+      expect(privateAddressWarning(url), url).toBeUndefined();
+    }
   });
 
   it("doesn't lock out a solo maintainer", () => {
