@@ -13,7 +13,10 @@
 # Each apply checks that its flag files are still the ones on main, so re-running an old run
 # can't put old flag files back; to apply the current main again, use "Run workflow".
 #
-# Every environment is applied by exactly one job. The non-production job applies only the
+# Every environment's flag settings are applied by exactly one job. (One exception: a flag that is
+# new in YAML is created in Flagsmith by the first job, switched off in every environment, since
+# Flagsmith creates a flag project-wide; its settings in production still wait for approval.)
+# The non-production job applies only the
 # environments it lists, and refuses (changing nothing) if one of them looks like production.
 # The production job applies every other environment, so a new one (QA, Production EU) waits
 # for a reviewer until you add it to the non-production list. Keep the two lists the same, and
