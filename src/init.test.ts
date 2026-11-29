@@ -178,6 +178,8 @@ describe("init's default non-production list", () => {
     expect(defaultNonProduction(["Staging", "prod-eu", "Dev", "Preprod", "Live"])).toEqual(["Dev", "Preprod", "Staging"]);
     expect(defaultNonProduction(["Production", "prod-eu"])).toEqual([]);
     expect(defaultNonProduction([])).toEqual([]);
+    // Unusual names are left to the job with approval, never guessed into the one without.
+    expect(defaultNonProduction(["Development", "Staging", "EUProd", "AppProd", "Main", "Customer", "Release", "本番", "Prοd", "Production", "Sandbox", "UAT-2", "Integration", "Non-Live"])).toEqual(["Development", "Integration", "Sandbox", "Non-Live", "Staging", "UAT-2"]);
   });
 
   const folder = (files: Record<string, string>) => {
@@ -207,7 +209,7 @@ flags:
     expect(empty.list).toEqual(["Development", "Staging"]);
     const allProd = await pickNonProduction(folder({ "production.yaml": env("Production") }));
     expect(allProd.list).toEqual(["Development", "Staging"]);
-    expect(allProd.note).toContain("looks like production");
+    expect(allProd.note).toContain("is clearly non-production");
   });
 
   it("doesn't crash on broken flag files", async () => {
@@ -225,5 +227,39 @@ flags:
     const text = checklist({ dir: "flags", nonProduction: ["Development"], branch: "main", force: false });
     expect(text).toContain("validate and plan fail if a listed name has no flag file");
     expect(text).toContain("Working alone: 0 approvals and no code owner review, or you can't merge.");
+  });
+});
+
+describe("example workflows", () => {
+  const steps = (wf: { jobs: Record<string, { steps: { uses?: string }[] }> }) => Object.values(wf.jobs).flatMap((j) => j.steps);
+
+  it("pin every action by commit SHA, the same one in every file", () => {
+    const pins = new Map<string, Set<string>>();
+    for (const name of WORKFLOWS) {
+      const text = readFileSync(path.join(templates, name), "utf8");
+      for (const st of steps(YAML.parse(text))) {
+        if (!st.uses) continue;
+        const [action, ref] = st.uses.split("@");
+        expect(ref, `${name}: ${st.uses}`).toMatch(/^[0-9a-f]{40}$/);
+        pins.set(action, (pins.get(action) ?? new Set()).add(ref));
+      }
+      // Pins survive init's changes.
+      expect(customize(text, { dir: "config/flags", nonProduction: ["Dev"], branch: "trunk", force: false })).toContain("uses: actions/checkout@");
+    }
+    expect([...pins.keys()].sort()).toEqual(["Akash-016/flagops", "actions/checkout"]);
+    for (const [action, refs] of pins) expect(refs.size, action).toBe(1);
+  });
+
+  it("declare their own permissions, so a read-only GITHUB_TOKEN default doesn't break them", () => {
+    const needs: Record<string, Record<string, string>> = {
+      "flagops-plan.yml": { contents: "read", "pull-requests": "write" },
+      "flagops-drift.yml": { contents: "read", issues: "write" },
+      "flagops-validate.yml": { contents: "read" },
+      "flagops-apply.yml": { contents: "read" },
+    };
+    for (const name of WORKFLOWS) {
+      const wf = YAML.parse(readFileSync(path.join(templates, name), "utf8"));
+      expect(wf.permissions, name).toEqual(needs[name]);
+    }
   });
 });

@@ -28,13 +28,28 @@ jobs:
           npm run build
           git diff --exit-code dist || (echo "dist/ is out of date: run npm run build and commit it" && exit 1)
 
-  integration:
+  # The round trip against the pinned Flagsmith and an older release. The required check is
+  # the "integration" job below, which passes only if every version here passed.
+  integration-matrix:
+    name: integration (${{ matrix.flagsmith }})
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: write # the Action posts its plan comment on pull requests to this repo
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Only one version posts the plan comment: two runs racing could each find no
+          # comment and both create one.
+          - flagsmith: 2.295.2
+            comment: true
+          - flagsmith: 2.200.0
+            comment: false
     env:
       FLAGSMITH_API_URL: http://localhost:8000/api/v1
+      FLAGSMITH_VERSION: ${{ matrix.flagsmith }} # read by docker-compose.yml
+      POST_COMMENT: ${{ matrix.comment && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
@@ -127,6 +142,7 @@ jobs:
             keys="$keys $(curl -sf -X POST -H "$auth" -H "Content-Type: application/json" \
               -d '{"name": "ci"}' "$FLAGSMITH_API_URL/environments/$k/api-keys/" | jq -r .key)"
           done
+          for key in $keys; do echo "::add-mask::$key"; done
           readonly_cli="env FLAGSMITH_ADMIN_KEY=wrong-on-purpose FLAGSMITH_ENVIRONMENT_KEYS=$(echo $keys | tr ' ' ',') $cli"
           expect_exit 0 $readonly_cli drift
           $readonly_cli plan --no-code
@@ -216,17 +232,107 @@ jobs:
 
           echo "--- a segment renamed in the dashboard: drift (exit 2) in both modes, apply skips that flag and fails with the reason"
           beta=$(curl -sf -H "$auth" "$FLAGSMITH_API_URL/projects/$FLAGSMITH_PROJECT/segments/" | jq -r '.results[] | select(.name=="beta_testers") | .id')
-          curl -sf -X PATCH -H "$auth" -H "Content-Type: application/json" -d '{"name":"beta"}' "$FLAGSMITH_API_URL/projects/$FLAGSMITH_PROJECT/segments/$beta/" > /dev/null
+          rename_segment() { # rename_segment <id> <name>: send the whole segment back, as the dashboard does
+            # (Flagsmith 2.200.0 answers a PATCH with only the name with HTTP 500)
+            curl -sf -H "$auth" "$FLAGSMITH_API_URL/projects/$FLAGSMITH_PROJECT/segments/$1/" | jq --arg n "$2" '.name = $n' \
+              | curl -sf -X PUT -H "$auth" -H "Content-Type: application/json" -d @- "$FLAGSMITH_API_URL/projects/$FLAGSMITH_PROJECT/segments/$1/" > /dev/null
+          }
+          rename_segment "$beta" beta
           $cli drift | tee drift.txt || true
           grep -q "segment renamed or deleted outside Git" drift.txt
           expect_exit 2 $readonly_cli drift
           expect_exit 1 $cli apply --yes
-          curl -sf -X PATCH -H "$auth" -H "Content-Type: application/json" -d '{"name":"beta_testers"}' "$FLAGSMITH_API_URL/projects/$FLAGSMITH_PROJECT/segments/$beta/" > /dev/null
+          rename_segment "$beta" beta_testers
           expect_exit 0 $cli drift
 
           echo "--- pull writes the overrides back"
           $cli pull
           grep -A8 "  dark_mode:" flags/production.yaml | grep -q "segment: beta_testers"
+          expect_exit 0 $cli drift
+
+          echo "--- --no-production: refuses when Production is in the run, and changes nothing anywhere"
+          cp -r flags flags-saved
+          sed -i '/max_cart_items:/{n;n;s/value: 25/value: 30/}' flags/production.yaml
+          sed -i '/max_cart_items:/{n;n;s/value: 50/value: 60/}' flags/development.yaml
+          grep -A2 max_cart_items: flags/production.yaml | grep -q "value: 30"
+          grep -A2 max_cart_items: flags/development.yaml | grep -q "value: 60"
+          expect_exit 1 sh -c "$cli apply --no-production --yes > refused.txt 2>&1"
+          cat refused.txt
+          grep -q "Production looks like production" refused.txt
+          $cli plan --no-code | tee plan.txt # both changes still waiting: nothing was applied
+          grep -q "max_cart_items.*25.*30" plan.txt
+          grep -q "max_cart_items.*50.*60" plan.txt
+          expect_exit 0 $cli apply --no-production --skip-env Production --yes
+          rm -rf flags && mv flags-saved flags
+          $cli apply --yes
+          expect_exit 0 $cli drift
+
+          echo "--- multivariate: pull writes the weights, a control value change keeps them, a weight change applies"
+          mv_id=$(curl -sf -X POST -H "$auth" -H "Content-Type: application/json" "$FLAGSMITH_API_URL/projects/$FLAGSMITH_PROJECT/features/" \
+            -d '{"name":"ci_checkout_button","initial_value":"blue","default_enabled":true,"multivariate_options":[{"type":"unicode","string_value":"green","default_percentage_allocation":30},{"type":"unicode","string_value":"red","default_percentage_allocation":20}]}' | jq -r .id)
+          weights() { # weights: Production's weights of ci_checkout_button, as "green=30 red=20"
+            local mv_state=$(curl -sf -H "$auth" "$FLAGSMITH_API_URL/environments/$env_key/featurestates/?feature=$mv_id" \
+              | jq '(.results? // .) | .[] | select(.identity==null and .feature_segment==null)')
+            local options=$(curl -sf -H "$auth" "$FLAGSMITH_API_URL/projects/$FLAGSMITH_PROJECT/features/$mv_id/")
+            jq -rn --argjson s "$mv_state" --argjson f "$options" \
+              '[$s.multivariate_feature_state_values[] | . as $v | ($f.multivariate_options[] | select(.id==$v.multivariate_feature_option) | .string_value) + "=" + ($v.percentage_allocation|tonumber|if . == floor then floor else . end|tostring)] | sort | join(" ")'
+          }
+          mv_set() { # mv_set <js>: edit ci_checkout_button in production.yaml, with f the flag
+            node -e 'const fs=require("fs"),Y=require(process.env.GITHUB_WORKSPACE+"/node_modules/yaml");const p="flags/production.yaml",y=Y.parse(fs.readFileSync(p,"utf8"));const f=y.flags.ci_checkout_button;eval(process.argv[1]);fs.writeFileSync(p,Y.stringify(y))' "$1"
+          }
+          $cli pull
+          grep -A6 "  ci_checkout_button:" flags/production.yaml | tee mv.txt
+          grep -q "green: 30" mv.txt && grep -q "red: 20" mv.txt
+          $cli validate
+          $cli plan --no-code | tee plan.txt
+          grep -q "Nothing to apply" plan.txt
+          expect_exit 0 $cli drift
+          expect_exit 0 $readonly_cli drift
+          mv_set 'f.value="purple"'
+          $cli apply --yes
+          expect_exit 0 $cli drift
+          [ "$(weights)" = "green=30 red=20" ] || { echo "::error::weights changed with the control value: $(weights)"; exit 1; }
+          mv_set 'f.variants={green:50,red:10}'
+          $cli plan --no-code | tee plan.txt
+          grep -q "ci_checkout_button: variants" plan.txt
+          $cli apply --yes
+          [ "$(weights)" = "green=50 red=10" ] || { echo "::error::weights not applied: $(weights)"; exit 1; }
+          expect_exit 0 $cli drift
+          expect_exit 0 $readonly_cli drift
+
+          echo "--- feature versioning (v2): plan and drift work in both modes, apply stops"
+          v2_env=$(curl -sf -X POST -H "$auth" -H "Content-Type: application/json" \
+            -d "{\"name\":\"CI Versioned\",\"project\":$FLAGSMITH_PROJECT}" "$FLAGSMITH_API_URL/environments/")
+          v2_key=$(echo "$v2_env" | jq -r .api_key); v2_id=$(echo "$v2_env" | jq -r .id)
+          curl -sf -X POST -H "$auth" "$FLAGSMITH_API_URL/environments/$v2_key/enable-v2-versioning/" > /dev/null
+          for i in $(seq 1 60); do # the task processor turns it on
+            [ "$(curl -sf -H "$auth" "$FLAGSMITH_API_URL/environments/$v2_key/" | jq -r .use_v2_feature_versioning)" = true ] && break
+            sleep 2
+          done
+          [ "$(curl -sf -H "$auth" "$FLAGSMITH_API_URL/environments/$v2_key/" | jq -r .use_v2_feature_versioning)" = true ]
+          v2_ro=$(curl -sf -X POST -H "$auth" -H "Content-Type: application/json" -d '{"name": "ci"}' "$FLAGSMITH_API_URL/environments/$v2_key/api-keys/" | jq -r .key)
+          v2_readonly_cli="env FLAGSMITH_ADMIN_KEY=wrong-on-purpose FLAGSMITH_ENVIRONMENT_KEYS=$(echo $keys $v2_ro | tr ' ' ',') $cli"
+          $cli pull
+          expect_exit 0 $cli drift
+          expect_exit 0 $v2_readonly_cli drift
+          banner=$(curl -sf -H "$auth" "$FLAGSMITH_API_URL/projects/$FLAGSMITH_PROJECT/features/?search=banner_message" \
+            | jq -r '(.results? // .) | .[] | select(.name=="banner_message") | .id')
+          curl -sf -X POST -H "$auth" -H "Content-Type: application/json" "$FLAGSMITH_API_URL/environments/$v2_id/features/$banner/versions/" \
+            -d '{"publish_immediately":true,"feature_states_to_update":[{"feature_segment":null,"enabled":true,"feature_state_value":{"type":"unicode","string_value":"versioned"}}]}' > /dev/null
+          $cli drift | tee drift.txt || true
+          grep -q 'banner_message: .*"versioned" (changed outside Git)' drift.txt
+          expect_exit 2 $v2_readonly_cli drift
+          $cli plan --no-code | tee plan.txt
+          grep -q 'banner_message: .*"versioned"' plan.txt
+          expect_exit 1 sh -c "$cli apply --yes > refused.txt 2>&1"
+          cat refused.txt
+          grep -q "uses feature versioning (v2)" refused.txt
+          expect_exit 2 $cli drift # apply changed nothing
+          $cli pull
+          expect_exit 0 $cli drift
+          expect_exit 0 $v2_readonly_cli drift
+          curl -sf -X DELETE -H "$auth" "$FLAGSMITH_API_URL/environments/$v2_key/" > /dev/null
+          rm flags/ci-versioned.yaml
           expect_exit 0 $cli drift
 
           echo "--- a dashboard change for the Action steps below to find and fix"
@@ -254,8 +360,8 @@ jobs:
           environment-keys: ${{ env.CI_ENV_KEYS }}
           dir: ${{ env.CI_FLAGS_DIR }}
           # On a pull request from this repo (not a fork, whose token can't write), post the
-          # real comment, so the comment step is tested end to end.
-          comment: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+          # real comment, so the comment step is tested end to end. Only the 2.295.2 run posts.
+          comment: ${{ env.POST_COMMENT }}
 
       - name: "Action: drift with the admin key"
         id: drift
@@ -293,8 +399,40 @@ jobs:
           grep -q "read-only keys" "$RUNNER_TEMP/flagops-plan.md"
           node dist/cli.cjs drift --dir "$CI_FLAGS_DIR"
 
+      # latest-only through the Action's own code (dist/action.cjs), against a local origin so the
+      # branch tip is known, whatever else is pushed to this repo meanwhile.
+      - name: "Action: latest-only refuses a re-run whose flag files are out of date"
+        run: |
+          w="$RUNNER_TEMP/latest"; rm -rf "$w"; mkdir -p "$w"
+          git init -q --bare -b main "$w/origin.git"
+          git clone -q "$w/origin.git" "$w/repo" 2> /dev/null
+          cd "$w/repo"
+          git config user.email ci@example.com && git config user.name ci
+          cp -r "$CI_FLAGS_DIR" flags
+          git add flags && git commit -qm flags && git push -q origin HEAD:main
+          old=$(git rev-parse HEAD)
+          run() { # run <sha>: the Action's apply, as for a push to main at <sha>
+            env GITHUB_ACTION_PATH="$GITHUB_WORKSPACE" GITHUB_WORKSPACE="$w/repo" GITHUB_REF=refs/heads/main GITHUB_SHA="$1" \
+              INPUT_COMMAND=apply INPUT_DIR=flags INPUT_PROJECT="$FLAGSMITH_PROJECT" INPUT_LATEST_ONLY=true \
+              node "$GITHUB_WORKSPACE/dist/action.cjs"
+          }
+          echo "--- the run is for the branch tip: goes ahead"
+          run "$old"
+          echo "--- a newer commit that doesn't touch the flag files: goes ahead"
+          echo notes > notes.txt && git add notes.txt && git commit -qm notes && git push -q origin HEAD:main
+          run "$old" | tee out.txt
+          grep -q "flag files are the same" out.txt
+          echo "--- a newer commit that changes the flag files: refused, and nothing applied"
+          sed -i '/max_cart_items:/{n;n;s/value: [0-9]*/value: 99/}' flags/production.yaml
+          git commit -qam "flag change" && git push -q origin HEAD:main
+          set +e; run "$old" > out.txt 2>&1; got=$?; set -e
+          cat out.txt
+          [ "$got" = 1 ] || { echo "::error::expected exit 1, got $got"; exit 1; }
+          grep -q "have changed since" out.txt
+          node "$GITHUB_WORKSPACE/dist/cli.cjs" drift --dir "$CI_FLAGS_DIR"
+
       - name: Check the plan comment on the pull request
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        if: env.POST_COMMENT == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
@@ -307,3 +445,17 @@ jobs:
       - name: Flagsmith logs on failure
         if: failure()
         run: docker compose logs --tail 100
+
+  # The required status check. A matrix job's checks are named "integration (<version>)",
+  # so this job keeps the plain name and fails unless every version passed.
+  integration:
+    if: always()
+    needs: integration-matrix
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every Flagsmith version passed
+        env:
+          RESULT: ${{ needs.integration-matrix.result }}
+        run: |
+          echo "integration-matrix: $RESULT"
+          [ "$RESULT" = success ]

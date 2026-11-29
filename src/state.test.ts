@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { mkdir, mkdtemp, readdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildPlans, findStaleFlagFiles, listFlagFiles, liveFromDocument, removeStaleFlagFiles, staleFlagFileWarning, staleMismatch, type LiveSource } from "./state.js";
+import { adminSource, buildPlans, findStaleFlagFiles, listFlagFiles, liveFromDocument, readVariants, removeStaleFlagFiles, staleFlagFileWarning, staleMismatch, type LiveSource } from "./state.js";
 import type { EnvironmentDocument, FlagsmithClient } from "./flagsmith.js";
 import { archiveConflicts, countActions, countDrift, formatDrift, formatDriftMarkdown, segmentProblems } from "./diff.js";
 import { applyPlans } from "./apply.js";
@@ -171,6 +171,105 @@ flags:
   });
 });
 
+describe("variant weights", () => {
+  it("names options by value as text, and gives up when two read the same or one has none", () => {
+    expect(readVariants([{ optionId: 2, value: 5, percent: 10, id: 7 }, { optionId: 1, value: "green", percent: 30 }])).toEqual({
+      variants: [{ optionId: 1, key: "green", percent: 30 }, { optionId: 2, key: "5", percent: 10, id: 7 }],
+    });
+    expect(readVariants([{ optionId: 1, value: 5, percent: 0 }, { optionId: 2, value: "5", percent: 0 }])).toEqual({ variantProblem: 'two options read as "5"' });
+    expect(readVariants([{ optionId: 1, value: true, percent: 0 }, { optionId: 2, value: "true", percent: 0 }]).variantProblem).toContain('"true"');
+    expect(readVariants([{ optionId: 1, value: null, percent: 0 }]).variantProblem).toContain("no value");
+    expect(readVariants([{ optionId: 1, value: "__proto__", percent: 0 }]).variantProblem).toContain("__proto__");
+    expect(readVariants([])).toEqual({ variants: [] });
+  });
+
+  it("reads every option from the Admin API, 0% for one with no weight record here", async () => {
+    const fs = {
+      listFeatures: async () => [
+        {
+          id: 1,
+          name: "btn",
+          is_archived: false,
+          type: "MULTIVARIATE",
+          multivariate_options: [
+            { id: 11, type: "unicode", string_value: "green" },
+            { id: 12, type: "int", integer_value: 5 },
+            { id: 13, type: "bool", boolean_value: false },
+          ],
+        },
+        { id: 2, name: "plain", is_archived: false, type: "STANDARD", multivariate_options: [] },
+      ],
+      listEnvironmentStates: async () => [
+        { id: 100, feature: 1, enabled: true, feature_state_value: "blue", identity: null, feature_segment: null, multivariate_feature_state_values: [{ id: 51, multivariate_feature_option: 11, percentage_allocation: 30 }, { id: 52, multivariate_feature_option: 12, percentage_allocation: 12.5 }] },
+        { id: 101, feature: 2, enabled: false, feature_state_value: null, identity: null, feature_segment: null, multivariate_feature_state_values: [] },
+      ],
+      listOverrideStates: async () => [],
+    } as unknown as FlagsmithClient;
+    const live = await adminSource(fs, 1).readLive({ id: 3, name: "Production", api_key: "k", project: 1 });
+    expect(live.get("btn")!.variants).toEqual([
+      { optionId: 11, key: "green", percent: 30, id: 51 },
+      { optionId: 12, key: "5", percent: 12.5, id: 52 },
+      { optionId: 13, key: "false", percent: 0 },
+    ]);
+    expect(live.get("btn")!.variantsPartial).toBeUndefined();
+    expect(live.get("plain")).toEqual({ enabled: false, value: null, stateId: 101, featureId: 2, overrides: [], multivariate: false });
+  });
+
+  it("reads the weights from an environment document, marked as possibly missing options", () => {
+    const live = liveFromDocument({
+      ...doc,
+      feature_states: [
+        {
+          django_id: 10,
+          feature: { id: 1, name: "btn", type: "MULTIVARIATE" },
+          enabled: true,
+          feature_state_value: "blue",
+          feature_segment: null,
+          multivariate_feature_state_values: [
+            { id: 52, multivariate_feature_option: { id: 12, value: 5 }, percentage_allocation: 20 },
+            { id: 51, multivariate_feature_option: { id: 11, value: "green" }, percentage_allocation: 30 },
+          ],
+        },
+      ],
+    });
+    expect(live.get("btn")).toMatchObject({
+      variants: [{ optionId: 11, key: "green", percent: 30, id: 51 }, { optionId: 12, key: "5", percent: 20, id: 52 }],
+      variantsPartial: true,
+    });
+  });
+
+  const mvSource = (partial: boolean): LiveSource => ({
+    listEnvironments: async () => [{ id: 1, name: "Production", api_key: "k", project: 1 }],
+    readLive: async () =>
+      new Map([
+        ["btn", { enabled: true, value: "blue", stateId: 1, featureId: 5, multivariate: true, variants: [{ optionId: 11, key: "green", percent: 30, id: 51 }], ...(partial ? { variantsPartial: true } : {}) }],
+        ["other", { enabled: true, value: "x", stateId: 2, featureId: 6, multivariate: true, variants: [] }],
+      ]),
+    missing: "Flagsmith only has",
+    archived: partial ? undefined : async () => [],
+    segmentNames: async () => [],
+  });
+  const mvDir = async (variants: string) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "flagops-"));
+    await writeFile(path.join(dir, "production.yaml"), `environment: Production\nflags:\n  btn:\n    enabled: true\n    value: blue\n    variants:\n${variants}  other:\n    enabled: true\n    value: x\n`);
+    return dir;
+  };
+
+  it("stops on an option Flagsmith doesn't have, and notes only flags whose weights it leaves alone", async () => {
+    await expect(buildPlans(mvSource(false), await mvDir("      purple: 10\n"))).rejects.toThrow('"btn" in Production: no option "purple" in Flagsmith (it has: "green")');
+    const [plan] = await buildPlans(mvSource(false), await mvDir("      green: 40\n"));
+    expect(plan.changes).toMatchObject([{ kind: "variants", flag: "btn", before: { green: 30 }, after: { green: 40 } }]);
+    expect([...plan.multivariate]).toEqual(["other"]);
+  });
+
+  it("with read-only keys, counts an option the document doesn't list as 0% instead of stopping", async () => {
+    expect((await buildPlans(mvSource(true), await mvDir("      green: 30\n      purple: 0\n")))[0].changes).toEqual([]);
+    const [plan] = await buildPlans(mvSource(true), await mvDir("      green: 30\n      purple: 10\n"));
+    expect(plan.changes).toMatchObject([{ kind: "variants", before: { green: 30, purple: 0 }, after: { green: 30, purple: 10 } }]);
+    expect(formatDrift([plan])).toContain("Git says variants purple 10%, Flagsmith has variants purple 0%");
+  });
+});
+
 describe("missing flag files in drift", () => {
   const env = (id: number, name: string) => ({ id, name, api_key: `k${id}`, project: 1 });
   const source = (names: string[]): LiveSource => ({
@@ -240,6 +339,36 @@ describe("missing flag files in drift", () => {
     await expect(buildPlans(s, dir, undefined, ["Sandbx"], true)).rejects.toThrow("No flag file or Flagsmith environment for environment(s) to skip: sandbx");
     // Plan and apply still need a flag file for every skipped name.
     await expect(buildPlans(s, dir, undefined, ["Sandbox"])).rejects.toThrow("No flag file for environment(s) to skip: sandbox");
+  });
+
+  it("still stops on a variants name Flagsmith doesn't have when it also reports a missing file", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "flagops-"));
+    await writeFile(path.join(dir, "production.yaml"), "environment: Production\nflags:\n  btn:\n    enabled: true\n    value: blue\n    variants:\n      purple: 10\n");
+    const s: LiveSource = {
+      listEnvironments: async () => [env(1, "Production"), env(2, "Stage")],
+      readLive: async () =>
+        new Map([["btn", { enabled: true, value: "blue", stateId: 1, featureId: 5, multivariate: true, variants: [{ optionId: 1, key: "green", percent: 30 }] }]]),
+      missing: "Flagsmith only has",
+      archived: async () => [],
+      segmentNames: async () => [],
+    };
+    // Drift reports it as drift (an option renamed in the dashboard), next to the missing file.
+    const bad = await buildPlans(s, dir, undefined, undefined, true);
+    expect(bad.map((p) => [p.environment, p.changes.map((c) => c.kind)])).toEqual([
+      ["Stage", ["nofile"]],
+      ["Production", ["badvariants"]],
+    ]);
+    expect(countDrift(bad)).toBe(2);
+    // Plan and apply still stop on it.
+    await expect(buildPlans(s, dir)).rejects.toThrow('no option "purple" in Flagsmith');
+    // With a known option, both the weight change and the missing file are reported.
+    await writeFile(path.join(dir, "production.yaml"), "environment: Production\nflags:\n  btn:\n    enabled: true\n    value: blue\n    variants:\n      green: 40\n");
+    const plans = await buildPlans(s, dir, undefined, undefined, true);
+    expect(plans.map((p) => [p.environment, p.changes.map((c) => c.kind)])).toEqual([
+      ["Stage", ["nofile"]],
+      ["Production", ["variants"]],
+    ]);
+    expect(countDrift(plans)).toBe(2);
   });
 
   it("with read-only keys, only checks the environments the keys cover", async () => {

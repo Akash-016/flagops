@@ -3,8 +3,8 @@
 import { lstat, readdir, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { parseFlagFile, type FlagFile } from "./flagfile.js";
-import { fromTyped, readEnvironmentDocument, type Environment, type EnvironmentDocument, type Feature, type FlagsmithClient } from "./flagsmith.js";
-import { diffEnvironment, sortByEnvironment, type EnvironmentPlan, type LiveFlags, type LiveOverride } from "./diff.js";
+import { fromTyped, readEnvironmentDocument, type Environment, type EnvironmentDocument, type Feature, type FlagsmithClient, type FlagValue } from "./flagsmith.js";
+import { diffEnvironment, sortByEnvironment, variantIssues, type EnvironmentPlan, type LiveFlag, type LiveFlags, type LiveOverride } from "./diff.js";
 import { checkSameFlags, type NamedFlagFile } from "./validate.js";
 
 // Reads every flag file and runs all offline checks: schema, one file per environment,
@@ -129,6 +129,22 @@ export interface LiveSource {
 
 const byPriority = (a: { priority: number }, b: { priority: number }) => a.priority - b.priority;
 
+// A multivariate flag's options as YAML names them: by value, as text. If two options read
+// the same (5 and "5"), or one has no value, YAML can't name them, so the reason is kept
+// instead and FlagOps leaves the weights alone.
+export function readVariants(options: { optionId: number; value: FlagValue; percent: number; id?: number }[]): Pick<LiveFlag, "variants" | "variantProblem"> {
+  const sorted = [...options].sort((a, b) => a.optionId - b.optionId);
+  const seen = new Set<string>();
+  for (const o of sorted) {
+    if (o.value === null) return { variantProblem: "an option has no value, so YAML can't name it" };
+    const key = String(o.value);
+    if (key === "__proto__") return { variantProblem: 'an option is named "__proto__"' };
+    if (seen.has(key)) return { variantProblem: `two options read as ${JSON.stringify(key)}` };
+    seen.add(key);
+  }
+  return { variants: sorted.map((o) => ({ optionId: o.optionId, key: String(o.value), percent: o.percent, ...(o.id === undefined ? {} : { id: o.id }) })) };
+}
+
 export function adminSource(fs: FlagsmithClient, projectId: number): LiveSource {
   let features: Promise<Feature[]> | undefined;
   return {
@@ -138,10 +154,21 @@ export function adminSource(fs: FlagsmithClient, projectId: number): LiveSource 
       // Archived flags too: Flagsmith still serves them, and environment documents include them.
       const nameById = new Map((await features).map((f) => [f.id, f.name]));
       const mv = new Set((await features).filter((f) => f.type === "MULTIVARIATE").map((f) => f.id));
+      const options = new Map((await features).map((f) => [f.id, f.multivariate_options ?? []]));
       const live: LiveFlags = new Map();
       for (const s of await fs.listEnvironmentStates(env.api_key)) {
         const name = nameById.get(s.feature);
-        if (name) live.set(name, { enabled: s.enabled, value: s.feature_state_value ?? null, stateId: s.id, featureId: s.feature, overrides: [], multivariate: mv.has(s.feature) });
+        if (!name) continue;
+        const flag: LiveFlag = { enabled: s.enabled, value: s.feature_state_value ?? null, stateId: s.id, featureId: s.feature, overrides: [], multivariate: mv.has(s.feature) };
+        // Every option of the flag. One with no weight record here gets 0%.
+        const opts = options.get(s.feature) ?? [];
+        if (flag.multivariate || opts.length > 0) {
+          Object.assign(flag, readVariants(opts.map((o) => {
+            const w = s.multivariate_feature_state_values?.find((v) => v.multivariate_feature_option === o.id);
+            return { optionId: o.id, value: fromTyped(o), percent: w?.percentage_allocation ?? 0, id: w?.id };
+          })));
+        }
+        live.set(name, flag);
       }
       // Segment overrides: states from one call, then segment names and priorities per flag
       // that has any (Flagsmith only lists those per flag).
@@ -172,14 +199,21 @@ export function liveFromDocument(doc: EnvironmentDocument): LiveFlags {
   const live: LiveFlags = new Map();
   for (const s of doc.feature_states) {
     if (s.feature_segment) continue; // segment override, not the environment default
-    live.set(s.feature.name, {
+    const flag: LiveFlag = {
       enabled: s.enabled,
       value: s.feature_state_value ?? null,
       stateId: s.django_id,
       featureId: s.feature.id,
       overrides: [],
       multivariate: s.feature.type === "MULTIVARIATE",
-    });
+    };
+    // The document lists only options with a weight record in this environment.
+    const weights = s.multivariate_feature_state_values ?? [];
+    if (flag.multivariate || weights.length > 0) {
+      Object.assign(flag, readVariants(weights.map((w) => ({ optionId: w.multivariate_feature_option.id, value: w.multivariate_feature_option.value, percent: w.percentage_allocation, id: w.id }))));
+      flag.variantsPartial = true;
+    }
+    live.set(s.feature.name, flag);
   }
   // Segment overrides sit under each segment, with their priority.
   const found = new Map<string, (LiveOverride & { priority: number })[]>();
@@ -218,7 +252,7 @@ export interface PlannedEnvironment extends EnvironmentPlan {
   env: Environment;
   featureIds: Map<string, number>; // flags in Flagsmith -> feature id, for apply
   segmentOrder: Map<string, string[]>; // flags with "segments" in YAML -> segment names in order
-  multivariate: Set<string>; // multivariate flags: FlagOps sets the control value, not the weights
+  multivariate: Set<string>; // multivariate flags without "variants" in YAML: FlagOps leaves their weights alone
 }
 
 // Build the plan for every YAML file. Fails if a file names an environment the source doesn't have.
@@ -270,6 +304,7 @@ export async function buildPlans(
   }
 
   const plans: PlannedEnvironment[] = [];
+  const variantNames: string[] = [];
   for (const file of files) {
     const env = environments.find((e) => e.name.toLowerCase() === file.environment.toLowerCase());
     if (!env) {
@@ -285,10 +320,16 @@ export async function buildPlans(
       continue;
     }
     const live = await source.readLive(env);
+    const issues = variantIssues(file, live);
+    const planned = diffEnvironment(file, live, archived, segmentCount);
+    // Drift reports options renamed or deleted in the dashboard as drift, with everything else.
+    // Plan and apply stop on them.
+    if (missingFiles) planned.changes.push(...issues.map((i) => ({ kind: "badvariants" as const, flag: i.flag, message: i.message })));
+    else variantNames.push(...issues.map((i) => i.message));
     plans.push({
-      ...diffEnvironment(file, live, archived, segmentCount),
+      ...planned,
       env,
-      multivariate: new Set([...live].filter(([, l]) => l.multivariate).map(([name]) => name)),
+      multivariate: new Set([...live].filter(([name, l]) => l.multivariate && !(Object.hasOwn(file.flags, name) && file.flags[name].variants)).map(([name]) => name)),
       featureIds: new Map([...live].flatMap(([name, l]) => (l.featureId === undefined ? [] : [[name, l.featureId] as [string, number]]))),
       segmentOrder: new Map(Object.entries(file.flags).flatMap(([name, e]) => (e.segments ? [[name, e.segments.map((o) => o.segment)] as [string, string[]]] : []))),
     });
@@ -305,7 +346,8 @@ export async function buildPlans(
 
   // Flagsmith rejects a new flag whose name matches an existing one in any case, archived or
   // not. Stop here, before apply changes anything, with a message that says what to do.
-  const problems: string[] = [];
+  // Same for variants naming options Flagsmith doesn't have: FlagOps can't create them.
+  const problems: string[] = [...variantNames];
   for (const p of plans) {
     const liveNames = new Map(
       p.changes.filter((c) => c.kind === "untracked").map((c) => [c.flag.toLowerCase(), c.flag]),

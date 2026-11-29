@@ -28,10 +28,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
-      # With read-only keys, the moving v1 tag (fixes arrive automatically) is a fair trade.
-      # If you give this job the admin key (see above), pin a commit SHA, as flagops-apply.yml does.
-      - uses: Akash-016/flagops@v1
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      # Pinned by commit SHA, as in flagops-apply.yml, so a moved tag can't change what runs here.
+      - uses: Akash-016/flagops@4dc11b1f9baea56d11f27ad0fc5cbf1e3ce862c5 # v1.5.1
         with:
           command: drift
           api-url: ${{ vars.FLAGSMITH_API_URL }}

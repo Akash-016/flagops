@@ -31,6 +31,21 @@ export interface Feature {
   type?: string; // "STANDARD" or "MULTIVARIATE"
   tags?: number[];
   created_date?: string;
+  multivariate_options?: MultivariateOption[]; // in the project's feature list
+}
+
+// One option of a multivariate flag. Options belong to the whole project.
+export interface MultivariateOption extends TypedValue {
+  id: number;
+  default_percentage_allocation?: number;
+}
+
+// An option's weight in one environment. Flagsmith keeps one record per option and state,
+// but a write that leaves an option out deletes its record (the option then gets 0%).
+export interface MultivariateWeight {
+  id?: number;
+  multivariate_feature_option: number;
+  percentage_allocation: number;
 }
 
 export interface FeatureState {
@@ -41,6 +56,7 @@ export interface FeatureState {
   identity: number | null;
   feature_segment: number | null;
   updated_at?: string;
+  multivariate_feature_state_values?: MultivariateWeight[];
 }
 
 export interface Tag {
@@ -56,6 +72,7 @@ interface DocumentFeatureState {
   enabled: boolean;
   feature_state_value: FlagValue;
   feature_segment: { priority: number | null } | null;
+  multivariate_feature_state_values?: { id?: number; multivariate_feature_option: { id: number; value: FlagValue }; percentage_allocation: number }[];
 }
 
 export interface EnvironmentDocument {
@@ -117,9 +134,10 @@ const timeoutSetting = Number(process.env.FLAGSMITH_TIMEOUT);
 const TIMEOUT_MS = (Number.isFinite(timeoutSetting) && timeoutSetting >= 1 && timeoutSetting <= 3600 ? timeoutSetting : 30) * 1000;
 
 // GETs are safe to repeat, so a slow or briefly failing Flagsmith gets two more tries.
-// Writes are not retried after a timeout or 5xx: the change may still have happened.
+// Writes are not retried after a timeout or 5xx: the change may still have happened. A PATCH
+// or PUT whose connection was dropped gets one more try.
 // A 429 (rate limited) means nothing happened, so any request waits and tries again.
-async function fetchWithRetry(url: string, init: RequestInit): Promise<Response> {
+export async function fetchWithRetry(url: string, init: RequestInit): Promise<Response> {
   const method = init.method ?? "GET";
   for (let attempt = 1; ; attempt++) {
     let wait = attempt * 2000;
@@ -131,12 +149,18 @@ async function fetchWithRetry(url: string, init: RequestInit): Promise<Response>
         return res;
       }
     } catch (err) {
-      if (method !== "GET" || attempt === 3) {
-        const e = err as Error & { cause?: { message?: string; code?: string } };
+      const e = err as Error & { cause?: { message?: string; code?: string } };
+      // A connection Flagsmith closed (a keep-alive race): PATCH and PUT set the same state
+      // again, so one more try is safe. POST and DELETE are not repeated.
+      const dropped = ["ECONNRESET", "UND_ERR_SOCKET", "EPIPE"].includes(e.cause?.code ?? "");
+      const repeatable = method === "GET" || (dropped && (method === "PATCH" || method === "PUT") && attempt === 1);
+      if (!repeatable || attempt === 3) {
         const cause = e.cause?.code ?? e.cause?.message;
         const reason = e.name === "TimeoutError" ? `no answer in ${TIMEOUT_MS / 1000} s` : cause ? `${e.message} (${cause})` : e.message;
-        throw new Error(`Flagsmith ${method} ${url} failed: ${reason}`);
+        const hint = method === "GET" ? "" : " The change may or may not have been made: run flagops plan to see what is left, then apply again.";
+        throw new Error(`Flagsmith ${method} ${url} failed: ${reason}.${hint}`);
       }
+      if (method !== "GET") wait = 500;
     }
     await new Promise((r) => setTimeout(r, wait));
   }
@@ -336,6 +360,16 @@ export class FlagsmithClient {
     return this.request(`${this.apiUrl}/features/feature-segments/update-priorities/`, {
       method: "POST",
       body: JSON.stringify(order),
+    });
+  }
+
+  // Weights only: on/off and value stay as they are. The environment's own featurestates
+  // endpoint answers 200 to this but ignores the weights (checked against Flagsmith 2.295).
+  // Flagsmith deletes the weight of any option left out, so send every option.
+  updateVariants(s: { stateId: number; featureId: number; environmentId: number }, weights: MultivariateWeight[]) {
+    return this.request(`${this.apiUrl}/features/featurestates/${s.stateId}/`, {
+      method: "PATCH",
+      body: JSON.stringify({ feature: s.featureId, environment: s.environmentId, multivariate_feature_state_values: weights }),
     });
   }
 

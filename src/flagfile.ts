@@ -47,11 +47,30 @@ const overrideSchema = z.strictObject({
   value: flagValue,
 });
 
+// A multivariate flag's variant weights: option value -> percentage of users. Options
+// themselves are made in Flagsmith; YAML names them by value. An option left out gets 0%.
+export const roundPercent = (n: number) => Math.round(n * 1e6) / 1e6;
+const percent = z
+  .number({ error: "expected a percentage from 0 to 100" })
+  .min(0, "percentages can't be below 0")
+  .max(100, "percentages can't be above 100");
+const variantsSchema = z
+  .preprocess((v) => (v === null ? {} : v), z.record(z.string(), percent))
+  .superRefine((variants, ctx) => {
+    // Added in whole steps of 1e-10, so floating-point noise (33.3 + 33.3 + 33.4) counts as 100
+    // but a real excess (50 + 50.0000000005), which Flagsmith rejects, doesn't.
+    const steps = Object.values(variants).reduce((a, b) => a + Math.round(b * 1e10), 0);
+    const total = steps / 1e10;
+    if (steps > 100 * 1e10) ctx.addIssue({ code: "custom", message: `percentages add up to ${roundPercent(total) > 100 ? roundPercent(total) : total}; at most 100 allowed` });
+  });
+
 const flagSchema = z
   .strictObject({
     archived: z.literal(true).optional(),
     enabled: z.boolean().optional(),
     value: flagValue.optional(),
+    // Leave the key out to leave the weights as they are in Flagsmith.
+    variants: variantsSchema.optional(),
     // In priority order: the first segment a user matches wins. Leave the key out to leave
     // the flag's overrides alone; write [] to have none.
     segments: z.array(overrideSchema).optional(),
@@ -72,6 +91,7 @@ const flagSchema = z
     ...(f.archived ? { archived: true as const } : {}),
     enabled: f.enabled!,
     value: f.value!,
+    ...(f.variants ? { variants: f.variants } : {}),
     ...(f.segments ? { segments: f.segments } : {}),
   }));
 
@@ -80,7 +100,13 @@ export interface SegmentOverride {
   enabled: boolean;
   value: FlagValue;
 }
-export type FlagEntry = { enabled: boolean; value: FlagValue; archived?: true; segments?: SegmentOverride[] };
+export type FlagEntry = {
+  enabled: boolean;
+  value: FlagValue;
+  archived?: true;
+  variants?: Record<string, number>;
+  segments?: SegmentOverride[];
+};
 export const isArchived = (f: FlagEntry): boolean => f.archived === true;
 
 // Any name Flagsmith accepts and stores unchanged: no control characters, no leading or
@@ -100,7 +126,10 @@ export function nameProblem(name: string): string | undefined {
 }
 
 export const flagFileSchema = z.strictObject({
-  environment: z.string().min(1),
+  environment: z
+    .string()
+    .min(1)
+    .refine((e) => !EDGE_SPACE.test(e), "Flagsmith trims leading and trailing spaces from environment names; remove them"),
   flags: z
     .preprocess((v) => (v === null ? {} : v), z.record(z.string(), flagSchema))
     .default({})
@@ -129,19 +158,25 @@ export function fileNameFor(environmentName: string): string {
 // "segments" list (empty if it has none), so FlagOps manages them all from then on.
 // segmentCount: how many segments have each name. A flag with an override for a segment whose
 // name isn't unique gets no "segments" list (and a dropSegments reason for pull to report).
+// variants: each multivariate flag's weights by option value, or why YAML can't name its
+// options (written as dropVariants for pull to report).
 export function buildFlagFile(
   environmentName: string,
   features: Feature[],
   states: FeatureState[],
   overrides?: Map<string, SegmentOverride[]>,
   segmentCount?: Map<string, number>,
-): FlagFile & { flags: Record<string, FlagEntry & { dropSegments?: string }> } {
+  variants?: Map<string, { variants?: Record<string, number>; problem?: string }>,
+): FlagFile & { flags: Record<string, FlagEntry & { dropSegments?: string; dropVariants?: string }> } {
   const stateByFeature = new Map(states.map((s) => [s.feature, s]));
   const flags: FlagFile["flags"] = {};
   for (const f of [...features].sort((a, b) => a.name.localeCompare(b.name))) {
     const state = stateByFeature.get(f.id);
     if (!state || f.name === "__proto__") continue; // pull reports it as skipped
     const entry: FlagEntry = { enabled: state.enabled, value: state.feature_state_value ?? null };
+    const mv = variants?.get(f.name);
+    if (mv?.problem) (entry as { dropVariants?: string }).dropVariants = mv.problem;
+    else if (mv?.variants) entry.variants = mv.variants;
     const list = overrides?.get(f.name) ?? [];
     const unclear = list.find((o) => (segmentCount?.get(o.segment) ?? 1) !== 1);
     if (unclear) {
@@ -161,13 +196,25 @@ export function toYaml(file: FlagFile): string {
 export function parseFlagFile(text: string, source: string): FlagFile {
   let data: unknown;
   try {
-    data = YAML.parse(text);
+    // Keys that read as the same text are duplicates: 5 and "5" both become the key "5", and
+    // one would silently replace the other.
+    data = YAML.parse(text, {
+      uniqueKeys: (a, b) => a === b || (YAML.isScalar(a) && YAML.isScalar(b) && String(a.value) === String(b.value)),
+    });
   } catch (err) {
     throw new Error(`${source} is not valid YAML: ${(err as Error).message.split("\n")[0]}`);
   }
   const rawFlags = (data as { flags?: unknown } | null)?.flags;
   if (rawFlags && typeof rawFlags === "object" && Object.hasOwn(rawFlags, "__proto__")) {
     throw new Error(`${source} is not a valid flag file:\n  flags.__proto__: a flag can't be named __proto__ (a JavaScript object can't hold that key)`);
+  }
+  // Same for an option: the schema would drop the key without a word.
+  for (const [name, entry] of Object.entries(rawFlags && typeof rawFlags === "object" ? rawFlags : {})) {
+    const variants = (entry as { variants?: unknown } | null)?.variants;
+    if (variants && typeof variants === "object" && Object.hasOwn(variants, "__proto__")) {
+      throw new Error(`${source} is not a valid flag file:
+  flags.${name}.variants.__proto__: FlagOps can't manage an option named __proto__ (a JavaScript object can't hold that key)`);
+    }
   }
   const result = flagFileSchema.safeParse(data);
   if (!result.success) {

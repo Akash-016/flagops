@@ -94,6 +94,16 @@ describe("parseFlagFile", () => {
     expect(long(2000)).not.toThrow();
   });
 
+  it("rejects an environment name with leading or trailing spaces, like a flag name", () => {
+    const env = (e: string) => () => parseFlagFile(`environment: ${JSON.stringify(e)}
+flags:
+`, "dev.yaml");
+    expect(env(" Production")).toThrow(/trims leading and trailing spaces from environment names/);
+    expect(env("Production	")).toThrow(/environment names/);
+    expect(env("Staging" + String.fromCharCode(0xa0))).toThrow(/environment names/);
+    expect(env("Production EU")).not.toThrow();
+  });
+
   it("rejects __proto__ and invisible characters in names, and accepts an empty flags list", () => {
     expect(() => parseFlagFile('environment: Dev\nflags:\n  __proto__:\n    enabled: true\n    value: null\n', "dev.yaml")).toThrow(/__proto__/);
     expect(named("dark" + String.fromCharCode(0x200b) + "mode")).toThrow(/invisible/);
@@ -136,6 +146,48 @@ describe("parseFlagFile", () => {
     const file = buildFlagFile("Dev", [feature(1, "a")], [state(1, true)], new Map([["a", [{ segment: "staff", enabled: false, value: 1 }]]]), new Map([["staff", 2]]));
     expect(file.flags.a).toMatchObject({ enabled: true, value: null, dropSegments: '2 segments are named "staff"' });
     expect(file.flags.a.segments).toBeUndefined();
+  });
+
+  describe("variants", () => {
+    const base = "environment: Dev\nflags:\n  a:\n    enabled: true\n    value: blue\n    variants:\n";
+    const parse = (body: string) => () => parseFlagFile(base + body, "dev.yaml");
+
+    it("reads weights by option value, decimals included", () => {
+      expect(parse("      green: 30\n      red: 20\n")().flags.a.variants).toEqual({ green: 30, red: 20 });
+      expect(parse('      "5": 33.3\n      "true": 33.3\n      x: 33.4\n')().flags.a.variants).toEqual({ "5": 33.3, true: 33.3, x: 33.4 });
+      expect(parseFlagFile(base.replace("variants:\n", "variants: {}\n"), "dev.yaml").flags.a.variants).toEqual({});
+      expect(parseFlagFile(base.replace("    variants:\n", ""), "dev.yaml").flags.a.variants).toBeUndefined();
+    });
+
+    it("rejects weights out of range, a total over 100, and non-numbers", () => {
+      expect(parse("      green: 101\n")).toThrow(/flags\.a\.variants\.green: percentages can't be above 100/);
+      expect(parse("      green: -1\n")).toThrow(/below 0/);
+      expect(parse("      green: 60\n      red: 41\n")).toThrow(/flags\.a\.variants: percentages add up to 101; at most 100/);
+      expect(parse("      green: 60\n      red: 40\n")).not.toThrow();
+      expect(parse("      green: 33.3\n      red: 33.3\n      blue: 33.4\n")).not.toThrow(); // float noise
+      expect(parse("      green: 50\n      red: 50.0000000005\n")).toThrow(/add up to 100.0000000005/); // Flagsmith rejects it
+      expect(parse('      green: "30"\n')).toThrow(/expected a percentage/);
+      expect(parse("      green: .nan\n")).toThrow();
+    });
+
+    it("rejects an option listed twice, also when one copy is quoted", () => {
+      expect(parse("      green: 1\n      green: 2\n")).toThrow(/not valid YAML/);
+      expect(parse('      5: 1\n      "5": 2\n')).toThrow(/not valid YAML/);
+      expect(parse("      __proto__: 1\n")).toThrow(/__proto__/);
+    });
+  });
+
+  it("writes variants on pull, and leaves them out with a reason when options can't be named", () => {
+    const variants = new Map([
+      ["a", { variants: { green: 30, red: 0 } }],
+      ["b", { problem: 'two options read as "5"' }],
+    ]);
+    const file = buildFlagFile("Dev", [feature(1, "a"), feature(2, "b"), feature(3, "c")], [state(1, true, "blue"), state(2, true), state(3, true)], undefined, undefined, variants);
+    expect(file.flags.a).toEqual({ enabled: true, value: "blue", variants: { green: 30, red: 0 } });
+    expect(file.flags.b).toEqual({ enabled: true, value: null, dropVariants: 'two options read as "5"' });
+    expect(file.flags.c).toEqual({ enabled: true, value: null });
+    const { dropVariants: _, ...b } = file.flags.b;
+    expect(parseFlagFile(toYaml({ ...file, flags: { ...file.flags, b } }), "dev.yaml").flags.a).toEqual(file.flags.a);
   });
 
   it("explains what is wrong with a bad file", () => {

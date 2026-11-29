@@ -26,6 +26,7 @@ import { findReferences } from "./references.js";
 import { findStaleFlags, formatStale, formatStaleMarkdown } from "./stale.js";
 import { adminSource, buildPlans, findStaleFlagFiles, keySource, listFlagFiles, removeStaleFlagFiles, staleFlagFileWarning, staleMismatch, readFlagFiles, type LiveSource } from "./state.js";
 import { applyPlans } from "./apply.js";
+import { productionRefusal } from "./guards.js";
 import { checklist, githubRepo, pickNonProduction, writeRepoFiles, writeWorkflows } from "./init.js";
 import { fileURLToPath } from "node:url";
 import { codeOwnerReview, codeownersOnlyMe, ensureServerKeys, findCodeowners, otherWriters, planSetup, realGh, reviewMode, runSetup } from "./setup.js";
@@ -39,9 +40,20 @@ for (const method of ["log", "error"] as const) {
 
 const program = new Command();
 
+// The version from package.json, next to dist/ in the installed package and the Action.
+function packageVersion(): string {
+  try {
+    const dir = typeof __dirname === "string" ? __dirname : ".";
+    return (JSON.parse(readFileSync(path.join(dir, "..", "package.json"), "utf8")) as { version?: string }).version ?? "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
 program
   .name("flagops")
-  .description("Manage Flagsmith flags like code: every change reviewed in a pull request.");
+  .description("Manage Flagsmith flags like code: every change reviewed in a pull request.")
+  .version(packageVersion(), "-V, --version");
 
 function client(): FlagsmithClient {
   const { apiUrl, adminKey } = getConfig();
@@ -155,7 +167,9 @@ program
     const mode = reviewMode(me, reviewers, givenApprovals, writers);
     for (const note of mode.notes) console.log(`Note: ${note}`);
     const { solo, blockAdminBypass, approvals, teammates } = mode;
-    const steps = planSetup(realGh, { repo, apiUrl, adminKey, environmentKeys, reviewers, approvals, blockAdminBypass, solo });
+    const planNotes: string[] = [];
+    const steps = planSetup(realGh, { repo, apiUrl, adminKey, environmentKeys, reviewers, approvals, blockAdminBypass, solo }, planNotes);
+    for (const note of planNotes) console.log(`Note: ${note}`);
     console.log(`\nPlan for ${repo}:`);
     for (const step of steps) console.log(`  - ${step.title}`);
     // The local CODEOWNERS only matters when this folder is the repository being set up. GitHub
@@ -235,7 +249,13 @@ program
       const live = await source.readLive(env);
       const states = [...live].map(([, l]) => ({ id: l.stateId, feature: l.featureId!, enabled: l.enabled, feature_state_value: l.value, identity: null, feature_segment: null }));
       const overrides = new Map([...live].map(([name, l]) => [name, l.overrides ?? []]));
-      files.push({ target, file: buildFlagFile(env.name, features, states, overrides, segmentCount) });
+      // Multivariate flags: every option's weight, 0% included, so pull then plan shows nothing.
+      const variants = new Map<string, { variants?: Record<string, number>; problem?: string }>();
+      for (const [name, l] of live) {
+        if (l.variantProblem) variants.set(name, { problem: l.variantProblem });
+        else if (l.variants) variants.set(name, { variants: Object.fromEntries(l.variants.map((v) => [v.key, v.percent])) });
+      }
+      files.push({ target, file: buildFlagFile(env.name, features, states, overrides, segmentCount, variants) });
     }
 
     // Flagsmith accepts some names and values that validate rejects (a name with a tab, say).
@@ -243,10 +263,13 @@ program
     const skipped = new Map<string, string>();
     if (features.some((f) => f.name === "__proto__")) skipped.set("__proto__", "a flag can't be named __proto__ in a flag file");
     const noOverrides = new Map<string, string>();
+    const noVariants = new Map<string, string>();
     for (const { file } of files) {
       for (const [name, entry] of Object.entries(file.flags)) {
         if (entry.dropSegments) noOverrides.set(name, entry.dropSegments);
+        if (entry.dropVariants) noVariants.set(name, entry.dropVariants);
         delete entry.dropSegments;
+        delete entry.dropVariants;
       }
     }
     for (const { file } of files) {
@@ -255,6 +278,7 @@ program
         const name = issue.path[0] === "flags" && typeof issue.path[1] === "string" ? issue.path[1] : undefined;
         if (name === undefined) throw new Error(`Environment "${file.environment}": ${issue.message}`);
         if (issue.path[2] === "segments") noOverrides.set(name, issue.message);
+        else if (issue.path[2] === "variants") noVariants.set(name, issue.message);
         else if (!skipped.has(name)) skipped.set(name, issue.message);
       }
     }
@@ -263,6 +287,7 @@ program
     for (const { file } of files) {
       for (const name of skipped.keys()) delete file.flags[name];
       for (const name of noOverrides.keys()) if (file.flags[name]) delete file.flags[name].segments;
+      for (const name of noVariants.keys()) if (file.flags[name]) delete file.flags[name].variants;
     }
 
     // Flag files left from environments renamed or deleted in Flagsmith: apply stops while they
@@ -287,6 +312,9 @@ program
     }
     for (const [name, reason] of noOverrides) {
       console.error(`  ${JSON.stringify(name)}: segment overrides left out (${reason}); the flag's own settings were written, and its overrides stay unmanaged until that is fixed.`);
+    }
+    for (const [name, reason] of noVariants) {
+      console.error(`  ${JSON.stringify(name)}: variant weights left out (${reason}); the flag's own settings were written, and its weights stay unmanaged until that is fixed.`);
     }
     if (!opts.prune && mismatch) {
       console.error(`  ${mismatch} The flag files already in ${opts.dir} were left alone.`);
@@ -451,12 +479,8 @@ program
     // A job without an approval step must never reach production, even one added later under a
     // new name ("Production EU").
     if (!opts.production) {
-      const prod = plans.filter((p) => isProduction(p.environment)).map((p) => p.environment);
-      if (prod.length > 0) {
-        throw new Error(
-          `${prod.join(", ")} looks like production, and this apply doesn't apply production (--no-production). Nothing changed. Leave it to the production job.`,
-        );
-      }
+      const decision = productionRefusal(plans);
+      if (!decision.ok) throw new Error(decision.message);
     }
     const missingEnvs = missingEnvironments(plans);
     if (missingEnvs.length > 0) {

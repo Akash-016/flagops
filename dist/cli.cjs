@@ -10987,12 +10987,16 @@ async function fetchWithRetry(url2, init) {
         return res;
       }
     } catch (err) {
-      if (method !== "GET" || attempt === 3) {
-        const e = err;
+      const e = err;
+      const dropped = ["ECONNRESET", "UND_ERR_SOCKET", "EPIPE"].includes(e.cause?.code ?? "");
+      const repeatable = method === "GET" || dropped && (method === "PATCH" || method === "PUT") && attempt === 1;
+      if (!repeatable || attempt === 3) {
         const cause = e.cause?.code ?? e.cause?.message;
         const reason = e.name === "TimeoutError" ? `no answer in ${TIMEOUT_MS / 1e3} s` : cause ? `${e.message} (${cause})` : e.message;
-        throw new Error(`Flagsmith ${method} ${url2} failed: ${reason}`);
+        const hint = method === "GET" ? "" : " The change may or may not have been made: run flagops plan to see what is left, then apply again.";
+        throw new Error(`Flagsmith ${method} ${url2} failed: ${reason}.${hint}`);
       }
+      if (method !== "GET") wait = 500;
     }
     await new Promise((r) => setTimeout(r, wait));
   }
@@ -11155,6 +11159,15 @@ var FlagsmithClient = class {
     return this.request(`${this.apiUrl}/features/feature-segments/update-priorities/`, {
       method: "POST",
       body: JSON.stringify(order)
+    });
+  }
+  // Weights only: on/off and value stay as they are. The environment's own featurestates
+  // endpoint answers 200 to this but ignores the weights (checked against Flagsmith 2.295).
+  // Flagsmith deletes the weight of any option left out, so send every option.
+  updateVariants(s, weights) {
+    return this.request(`${this.apiUrl}/features/featurestates/${s.stateId}/`, {
+      method: "PATCH",
+      body: JSON.stringify({ feature: s.featureId, environment: s.environmentId, multivariate_feature_state_values: weights })
     });
   }
   updateState(envApiKey, stateId, change) {
@@ -30903,10 +30916,19 @@ var overrideSchema = external_exports.strictObject({
   enabled: external_exports.boolean({ error: "missing (true or false)" }),
   value: flagValue
 });
+var roundPercent = (n) => Math.round(n * 1e6) / 1e6;
+var percent = external_exports.number({ error: "expected a percentage from 0 to 100" }).min(0, "percentages can't be below 0").max(100, "percentages can't be above 100");
+var variantsSchema = external_exports.preprocess((v) => v === null ? {} : v, external_exports.record(external_exports.string(), percent)).superRefine((variants, ctx) => {
+  const steps = Object.values(variants).reduce((a, b) => a + Math.round(b * 1e10), 0);
+  const total = steps / 1e10;
+  if (steps > 100 * 1e10) ctx.addIssue({ code: "custom", message: `percentages add up to ${roundPercent(total) > 100 ? roundPercent(total) : total}; at most 100 allowed` });
+});
 var flagSchema = external_exports.strictObject({
   archived: external_exports.literal(true).optional(),
   enabled: external_exports.boolean().optional(),
   value: flagValue.optional(),
+  // Leave the key out to leave the weights as they are in Flagsmith.
+  variants: variantsSchema.optional(),
   // In priority order: the first segment a user matches wins. Leave the key out to leave
   // the flag's overrides alone; write [] to have none.
   segments: external_exports.array(overrideSchema).optional()
@@ -30924,6 +30946,7 @@ var flagSchema = external_exports.strictObject({
   ...f.archived ? { archived: true } : {},
   enabled: f.enabled,
   value: f.value,
+  ...f.variants ? { variants: f.variants } : {},
   ...f.segments ? { segments: f.segments } : {}
 }));
 var isArchived = (f) => f.archived === true;
@@ -30940,7 +30963,7 @@ function nameProblem(name) {
   return void 0;
 }
 var flagFileSchema = external_exports.strictObject({
-  environment: external_exports.string().min(1),
+  environment: external_exports.string().min(1).refine((e) => !EDGE_SPACE.test(e), "Flagsmith trims leading and trailing spaces from environment names; remove them"),
   flags: external_exports.preprocess((v) => v === null ? {} : v, external_exports.record(external_exports.string(), flagSchema)).default({}).superRefine((flags, ctx) => {
     const seen = /* @__PURE__ */ new Map();
     for (const name of Object.keys(flags)) {
@@ -30955,13 +30978,16 @@ var flagFileSchema = external_exports.strictObject({
 function fileNameFor(environmentName) {
   return environmentName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") + ".yaml";
 }
-function buildFlagFile(environmentName, features, states, overrides, segmentCount) {
+function buildFlagFile(environmentName, features, states, overrides, segmentCount, variants) {
   const stateByFeature = new Map(states.map((s) => [s.feature, s]));
   const flags = {};
   for (const f of [...features].sort((a, b) => a.name.localeCompare(b.name))) {
     const state = stateByFeature.get(f.id);
     if (!state || f.name === "__proto__") continue;
     const entry = { enabled: state.enabled, value: state.feature_state_value ?? null };
+    const mv = variants?.get(f.name);
+    if (mv?.problem) entry.dropVariants = mv.problem;
+    else if (mv?.variants) entry.variants = mv.variants;
     const list = overrides?.get(f.name) ?? [];
     const unclear = list.find((o) => (segmentCount?.get(o.segment) ?? 1) !== 1);
     if (unclear) {
@@ -30979,7 +31005,9 @@ function toYaml(file2) {
 function parseFlagFile(text2, source) {
   let data;
   try {
-    data = import_yaml.default.parse(text2);
+    data = import_yaml.default.parse(text2, {
+      uniqueKeys: (a, b) => a === b || import_yaml.default.isScalar(a) && import_yaml.default.isScalar(b) && String(a.value) === String(b.value)
+    });
   } catch (err) {
     throw new Error(`${source} is not valid YAML: ${err.message.split("\n")[0]}`);
   }
@@ -30987,6 +31015,13 @@ function parseFlagFile(text2, source) {
   if (rawFlags && typeof rawFlags === "object" && Object.hasOwn(rawFlags, "__proto__")) {
     throw new Error(`${source} is not a valid flag file:
   flags.__proto__: a flag can't be named __proto__ (a JavaScript object can't hold that key)`);
+  }
+  for (const [name, entry] of Object.entries(rawFlags && typeof rawFlags === "object" ? rawFlags : {})) {
+    const variants = entry?.variants;
+    if (variants && typeof variants === "object" && Object.hasOwn(variants, "__proto__")) {
+      throw new Error(`${source} is not a valid flag file:
+  flags.${name}.variants.__proto__: FlagOps can't manage an option named __proto__ (a JavaScript object can't hold that key)`);
+    }
   }
   const result = flagFileSchema.safeParse(data);
   if (!result.success) {
@@ -31126,6 +31161,44 @@ function diffOverrides(flag, entry, current, segmentCount) {
   }
   return changes;
 }
+function diffVariants(flag, wanted, current) {
+  const live = current.variants ?? [];
+  const unseen = Object.keys(wanted).filter((k) => !live.some((v) => v.key === k));
+  if (unseen.length > 0 && !current.variantsPartial) return [];
+  const keys = [...live.map((v) => v.key), ...unseen];
+  const before = Object.fromEntries(keys.map((k) => [k, live.find((v) => v.key === k)?.percent ?? 0]));
+  const after = Object.fromEntries(keys.map((k) => [k, Object.hasOwn(wanted, k) ? wanted[k] : 0]));
+  if (keys.every((k) => before[k] === after[k])) return [];
+  return [{ kind: "variants", flag, before, after, stateId: current.stateId, live, ...unseen.length > 0 ? { unseen } : {} }];
+}
+function variantIssues(wanted, live) {
+  const problems = [];
+  const push = (flag, message) => problems.push({ flag, message });
+  const where = (flag) => `"${flag}" in ${wanted.environment}`;
+  for (const [flag, entry] of Object.entries(wanted.flags)) {
+    if (!entry.variants) continue;
+    const names = Object.keys(entry.variants);
+    const current = live.get(flag);
+    if (current?.variantProblem) {
+      push(flag, `${where(flag)}: FlagOps can't manage its variant weights: ${current.variantProblem}. Remove "variants" from it in every flag file, or fix the options in Flagsmith.`);
+      continue;
+    }
+    if (names.length === 0) continue;
+    if (!current) {
+      push(flag, `${where(flag)}: lists variants, but the flag isn't in Flagsmith and FlagOps can't create its options. Create the flag and its options in Flagsmith, or remove "variants".`);
+      continue;
+    }
+    const options = current.variants ?? [];
+    const unknown2 = names.filter((n) => !options.some((o) => o.key === n));
+    if (unknown2.length === 0 || current.variantsPartial) continue;
+    const has = options.length === 0 ? "it has no options (not multivariate)" : `it has: ${options.map((o) => JSON.stringify(o.key)).join(", ")}`;
+    push(
+      flag,
+      `${where(flag)}: no option ${unknown2.map((n) => JSON.stringify(n)).join(", ")} in Flagsmith (${has}). FlagOps doesn't create options; add them in Flagsmith or fix the names in YAML.`
+    );
+  }
+  return problems;
+}
 function diffEnvironment(wanted, live, archivedLive, segmentCount) {
   const changes = [];
   for (const [flag, entry] of Object.entries(wanted.flags)) {
@@ -31140,6 +31213,7 @@ function diffEnvironment(wanted, live, archivedLive, segmentCount) {
     } else if (differ(before, after)) {
       changes.push({ kind: "update", flag, before, after, stateId: current.stateId });
     }
+    if (entry.variants && current) changes.push(...diffVariants(flag, entry.variants, current));
     if (entry.segments && (current || !isArchived(entry))) changes.push(...diffOverrides(flag, entry, current, segmentCount));
   }
   for (const [flag, current] of live) {
@@ -31150,7 +31224,7 @@ function diffEnvironment(wanted, live, archivedLive, segmentCount) {
   changes.sort((a, b) => a.flag.localeCompare(b.flag));
   return { environment: wanted.environment, changes };
 }
-var isAction = (c) => c.kind === "update" || c.kind === "create" || c.kind === "override" || c.kind === "order";
+var isAction = (c) => c.kind === "update" || c.kind === "create" || c.kind === "override" || c.kind === "order" || c.kind === "variants";
 function countActions(plans) {
   return plans.reduce((n, p) => n + p.changes.filter(isAction).length, 0);
 }
@@ -31217,6 +31291,11 @@ var show = (v) => {
 };
 var safe = (s) => /[\x00-\x1f\x7f\x85\u2028\u2029]/.test(s) ? JSON.stringify(s) : s;
 var guardOutput = (s) => s.replace(/\r(?!\n)/g, "\\r").replace(/^(\s*)::/gm, "$1: :").replace(/##\[/g, "## [");
+var changedOptions = (c) => {
+  const keys = c.live.map((v) => v.key);
+  return [...keys, ...Object.keys(c.after).filter((k) => !keys.includes(k))].filter((k) => c.before[k] !== c.after[k]);
+};
+var pct = (n) => `${roundPercent(n)}%`;
 var setting = (s) => `${s.enabled ? "on" : "off"}, value ${show(s.value)}`;
 function describe3(change) {
   const flag = safe(change.flag);
@@ -31251,9 +31330,17 @@ function describe3(change) {
       return `  ! no flag file for this environment (run flagops pull, or leave it unmanaged with --skip-env, Action input skip-environments)`;
     case "segment":
       return `  ! ${flag} [segment ${safe(change.segment)}]: ${change.found === 0 ? "no such segment in Flagsmith" : `${change.found} segments have this name`} (apply leaves this flag's overrides alone)`;
+    case "variants":
+      return `  ~ ${flag}: variants ${changedOptions(change).map((k) => `${safe(k)} ${pct(change.before[k])} -> ${pct(change.after[k])}`).join(", ")}${unseenNote(change.unseen, safe)}`;
+    case "badvariants":
+      return `  ! ${safe(change.message)}`;
     case "order":
       return `  ~ ${flag}: segment order ${change.before.map(safe).join(", ")} -> ${change.after.map(safe).join(", ")}`;
   }
+}
+function unseenNote(unseen, show2) {
+  if (!unseen || unseen.length === 0) return "";
+  return ` (Flagsmith doesn't list ${unseen.map(show2).join(", ")} in this environment: check the spelling; apply stops, changing nothing, if there is no such option)`;
 }
 var COMMENT_MARKER = "<!-- flagops-plan -->";
 function text(s) {
@@ -31301,6 +31388,13 @@ function planRow(c) {
       const mark = c.before === null ? "+" : c.after === null ? "-" : "~";
       return `| ${mark} | ${code(c.flag)} for segment ${code(c.segment)} | ${c.before ? both(c.before) : "(new override)"} | **${c.after ? both(c.after) : "override removed"}** |`;
     }
+    case "variants": {
+      const keys = changedOptions(c);
+      const list = (r) => keys.map((k) => `${code(k)} ${text(pct(r[k]))}`).join(", ");
+      return `| ~ | ${code(c.flag)} variants | ${list(c.before)} | **${list(c.after)}**${unseenNote(c.unseen, code)} |`;
+    }
+    case "badvariants":
+      return `| ! | ${code(c.flag)} variants | options changed in Flagsmith | ${text(c.message)} |`;
     case "order": {
       return `| ~ | ${code(c.flag)} segment order | ${c.before.map(code).join(", ")} | **${c.after.map(code).join(", ")}** |`;
     }
@@ -31313,7 +31407,7 @@ function planRow(c) {
   }
 }
 function multivariateNote(flags) {
-  return `Multivariate: ${flags.map(code).join(", ")}. FlagOps sets the control value; the variant weights stay as set in Flagsmith, so some users get a variant instead.`;
+  return `Multivariate: ${flags.map(code).join(", ")}. FlagOps sets the control value; the variant weights stay as set in Flagsmith, so some users get a variant instead. Add ${code("variants")} to a flag to manage its weights here.`;
 }
 function formatPlanMarkdown(plans, refs, notes = [], nonProduction) {
   const actions = countActions(plans);
@@ -31361,6 +31455,13 @@ function describeDrift(c, environment2 = "") {
       if (!c.after) return { git: "(not in Git)", live: `${both(c.before)}${seg}`, what: "override added outside Git" };
       return { git: `${both(c.after)}${seg}`, live: `${both(c.before)}${seg}`, what: "override changed outside Git" };
     }
+    case "variants": {
+      const keys = changedOptions(c);
+      const list = (r) => keys.map((k) => `${code(k)} ${text(pct(r[k]))}`).join(", ");
+      return { git: `variants ${list(c.after)}`, live: `variants ${list(c.before)}`, what: c.unseen ? `variant weights changed outside Git, or no option ${c.unseen.map(code).join(", ")} in Flagsmith` : "variant weights changed outside Git" };
+    }
+    case "badvariants":
+      return { git: "variants", live: text(c.message), what: "variant options changed outside Git" };
     case "order":
       return { git: `segments ${c.after.map(code).join(", ")}`, live: `segments ${c.before.map(code).join(", ")}`, what: "segment order changed outside Git" };
     case "environment":
@@ -31648,6 +31749,18 @@ async function readNamedFlagFiles(dir) {
   return files;
 }
 var byPriority = (a, b) => a.priority - b.priority;
+function readVariants(options) {
+  const sorted = [...options].sort((a, b) => a.optionId - b.optionId);
+  const seen = /* @__PURE__ */ new Set();
+  for (const o of sorted) {
+    if (o.value === null) return { variantProblem: "an option has no value, so YAML can't name it" };
+    const key = String(o.value);
+    if (key === "__proto__") return { variantProblem: 'an option is named "__proto__"' };
+    if (seen.has(key)) return { variantProblem: `two options read as ${JSON.stringify(key)}` };
+    seen.add(key);
+  }
+  return { variants: sorted.map((o) => ({ optionId: o.optionId, key: String(o.value), percent: o.percent, ...o.id === void 0 ? {} : { id: o.id } })) };
+}
 function adminSource(fs2, projectId) {
   let features;
   return {
@@ -31656,10 +31769,20 @@ function adminSource(fs2, projectId) {
       features ??= fs2.listFeatures(projectId);
       const nameById = new Map((await features).map((f) => [f.id, f.name]));
       const mv = new Set((await features).filter((f) => f.type === "MULTIVARIATE").map((f) => f.id));
+      const options = new Map((await features).map((f) => [f.id, f.multivariate_options ?? []]));
       const live = /* @__PURE__ */ new Map();
       for (const s of await fs2.listEnvironmentStates(env.api_key)) {
         const name = nameById.get(s.feature);
-        if (name) live.set(name, { enabled: s.enabled, value: s.feature_state_value ?? null, stateId: s.id, featureId: s.feature, overrides: [], multivariate: mv.has(s.feature) });
+        if (!name) continue;
+        const flag = { enabled: s.enabled, value: s.feature_state_value ?? null, stateId: s.id, featureId: s.feature, overrides: [], multivariate: mv.has(s.feature) };
+        const opts = options.get(s.feature) ?? [];
+        if (flag.multivariate || opts.length > 0) {
+          Object.assign(flag, readVariants(opts.map((o) => {
+            const w = s.multivariate_feature_state_values?.find((v) => v.multivariate_feature_option === o.id);
+            return { optionId: o.id, value: fromTyped(o), percent: w?.percentage_allocation ?? 0, id: w?.id };
+          })));
+        }
+        live.set(name, flag);
       }
       const overrides = await fs2.listOverrideStates(env.id);
       for (const featureId of new Set(overrides.map((o) => o.feature))) {
@@ -31687,14 +31810,20 @@ function liveFromDocument(doc) {
   const live = /* @__PURE__ */ new Map();
   for (const s of doc.feature_states) {
     if (s.feature_segment) continue;
-    live.set(s.feature.name, {
+    const flag = {
       enabled: s.enabled,
       value: s.feature_state_value ?? null,
       stateId: s.django_id,
       featureId: s.feature.id,
       overrides: [],
       multivariate: s.feature.type === "MULTIVARIATE"
-    });
+    };
+    const weights = s.multivariate_feature_state_values ?? [];
+    if (flag.multivariate || weights.length > 0) {
+      Object.assign(flag, readVariants(weights.map((w) => ({ optionId: w.multivariate_feature_option.id, value: w.multivariate_feature_option.value, percent: w.percentage_allocation, id: w.id }))));
+      flag.variantsPartial = true;
+    }
+    live.set(s.feature.name, flag);
   }
   const found = /* @__PURE__ */ new Map();
   for (const seg of doc.project.segments ?? []) {
@@ -31753,6 +31882,7 @@ async function buildPlans(source, dir, onlyEnvs, skipEnvs, missingFiles = false)
     segmentCount = new Map([...used].map((name) => [name, names.filter((n) => n === name).length]));
   }
   const plans = [];
+  const variantNames = [];
   for (const file2 of files) {
     const env = environments.find((e) => e.name.toLowerCase() === file2.environment.toLowerCase());
     if (!env) {
@@ -31767,10 +31897,14 @@ async function buildPlans(source, dir, onlyEnvs, skipEnvs, missingFiles = false)
       continue;
     }
     const live = await source.readLive(env);
+    const issues = variantIssues(file2, live);
+    const planned = diffEnvironment(file2, live, archived, segmentCount);
+    if (missingFiles) planned.changes.push(...issues.map((i) => ({ kind: "badvariants", flag: i.flag, message: i.message })));
+    else variantNames.push(...issues.map((i) => i.message));
     plans.push({
-      ...diffEnvironment(file2, live, archived, segmentCount),
+      ...planned,
       env,
-      multivariate: new Set([...live].filter(([, l]) => l.multivariate).map(([name]) => name)),
+      multivariate: new Set([...live].filter(([name, l]) => l.multivariate && !(Object.hasOwn(file2.flags, name) && file2.flags[name].variants)).map(([name]) => name)),
       featureIds: new Map([...live].flatMap(([name, l]) => l.featureId === void 0 ? [] : [[name, l.featureId]])),
       segmentOrder: new Map(Object.entries(file2.flags).flatMap(([name, e]) => e.segments ? [[name, e.segments.map((o) => o.segment)]] : []))
     });
@@ -31783,7 +31917,7 @@ async function buildPlans(source, dir, onlyEnvs, skipEnvs, missingFiles = false)
       plans.push({ environment: env.name, changes: [{ kind: "nofile", flag: "" }], env, featureIds: /* @__PURE__ */ new Map(), segmentOrder: /* @__PURE__ */ new Map(), multivariate: /* @__PURE__ */ new Set() });
     }
   }
-  const problems = [];
+  const problems = [...variantNames];
   for (const p of plans) {
     const liveNames = new Map(
       p.changes.filter((c) => c.kind === "untracked").map((c) => [c.flag.toLowerCase(), c.flag])
@@ -31839,6 +31973,11 @@ async function applyPlans(fs2, projectId, plans) {
             enabled: change.after.enabled,
             feature_state_value: change.after.value
           });
+        } else if (change.kind === "variants") {
+          await fs2.updateVariants(
+            { stateId: change.stateId, featureId: featureIdOf(plan, change.flag), environmentId: plan.env.id },
+            change.live.map((v) => ({ ...v.id === void 0 ? {} : { id: v.id }, multivariate_feature_option: v.optionId, percentage_allocation: change.after[v.key] }))
+          );
         } else if (change.kind === "override") {
           const featureId = featureIdOf(plan, change.flag);
           if (!change.live) {
@@ -31881,7 +32020,18 @@ function describeAction(c) {
     const mark = c.before === null ? "+" : c.after === null ? "-" : "~";
     return `${mark} ${safe(c.flag)} [segment ${safe(c.segment)}]`;
   }
+  if (c.kind === "variants") return `~ ${safe(c.flag)} variants`;
   return `${c.kind === "create" ? "+" : "~"} ${safe(c.flag)}`;
+}
+
+// src/guards.ts
+function productionRefusal(plans) {
+  const prod = plans.filter((p) => isProduction(p.environment)).map((p) => p.environment);
+  if (prod.length === 0) return { ok: true };
+  return {
+    ok: false,
+    message: `${prod.join(", ")} looks like production, and this apply doesn't apply production (--no-production). Nothing changed. Leave it to the production job.`
+  };
 }
 
 // src/init.ts
@@ -31889,8 +32039,15 @@ var import_promises3 = require("node:fs/promises");
 var import_node_path4 = __toESM(require("node:path"), 1);
 var WORKFLOWS = ["flagops-validate.yml", "flagops-plan.yml", "flagops-apply.yml", "flagops-drift.yml"];
 var DEFAULT_NON_PRODUCTION = ["Development", "Staging"];
+var NON_PROD_WORD = /^(dev|local|sandbox|test|qa|uat|stag|int|demo|preview|nonprod|preprod)/;
+function looksNonProduction(name) {
+  if (isProduction(name)) return false;
+  const folded = name.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const words = folded.split(/[^a-z0-9]+/).filter(Boolean);
+  return words.some((w) => NON_PROD_WORD.test(w)) || /\b(non|pre)[^a-z0-9]*(prod|prd|live)/.test(folded);
+}
 function defaultNonProduction(envNames) {
-  return sortByEnvironment(envNames.filter((name) => !isProduction(name)).map((environment2) => ({ environment: environment2 }))).map((e) => e.environment);
+  return sortByEnvironment(envNames.filter(looksNonProduction).map((environment2) => ({ environment: environment2 }))).map((e) => e.environment);
 }
 async function pickNonProduction(dir, read = readFlagFiles) {
   const fallback = (why) => ({
@@ -31911,9 +32068,12 @@ async function pickNonProduction(dir, read = readFlagFiles) {
     const first = (err instanceof Error ? err.message : String(err)).split("\n")[0];
     return fallback(`couldn't read the flag files in ${dir}/: ${first}`);
   }
-  const list = defaultNonProduction(files.map((f) => f.environment));
-  if (list.length === 0) return fallback(`every flag file in ${dir}/ looks like production`);
-  return { list, note: `Non-production list from ${dir}/: ${list.join(", ")}` };
+  const envNames = files.map((f) => f.environment);
+  const list = defaultNonProduction(envNames);
+  const left = envNames.filter((n) => !list.includes(n) && !isProduction(n));
+  const leftNote = left.length > 0 ? `. Left to the job that waits for approval: ${left.join(", ")}. Pass --non-production to choose yourself` : "";
+  if (list.length === 0) return fallback(`no flag file in ${dir}/ is clearly non-production${leftNote}`);
+  return { list, note: `Non-production list from ${dir}/: ${list.join(", ")}${leftNote}` };
 }
 var YAML_WORDS = /^(null|true|false|yes|no|on|off|y|n|~)$/i;
 var yamlValue = (s) => /^[A-Za-z][A-Za-z0-9_.-]*$/.test(s) && !YAML_WORDS.test(s) ? s : JSON.stringify(s);
@@ -32010,7 +32170,7 @@ function checklist(opts, repo) {
   const settings = repo ? `https://github.com/${repo}/settings` : "your repository's Settings";
   return [
     "Left to do in GitHub. The quickest way: flagops setup-github --create-keys --reviewer <teammate>",
-    "Or by hand (45-90 minutes; the README's quick start has details):",
+    "Or by hand (45-90 minutes; docs/setup-github.md in the FlagOps repository has details):",
     "",
     `1. Variable FLAGSMITH_API_URL, your Flagsmith API address (${repo ? `${settings}/variables/actions` : "Settings -> Secrets and variables -> Actions -> Variables"}):`,
     "     gh variable set FLAGSMITH_API_URL --body https://flagsmith.example.com/api/v1",
@@ -32047,6 +32207,9 @@ function explain(path6, output2) {
   }
   if (/billing plan/i.test(output2)) {
     return "GitHub's plan for this repository doesn't allow required reviewers (in private repositories they need GitHub Enterprise). Make the repository public, or run again without --reviewer to set up everything else.";
+  }
+  if (/HTTP 409/.test(output2) && path6.endsWith("/actions/permissions/workflow")) {
+    return "an organization or enterprise policy sets the workflow permissions; change them there.";
   }
   if (/HTTP 403|Resource not accessible|Must have admin rights/i.test(output2)) {
     return "you need admin rights on the repository (and a gh login with the repo scope: gh auth refresh -s repo).";
@@ -32119,6 +32282,7 @@ function environment(gh, repo, name, branch, reviewerIds, blockAdminBypass, remo
     }
   }
 }
+var GITHUB_ACTIONS_APP_ID = 15368;
 function rulesetBody(approvals, codeOwnerReview2 = true) {
   return {
     name: RULESET_NAME,
@@ -32134,13 +32298,15 @@ function rulesetBody(approvals, codeOwnerReview2 = true) {
           required_approving_review_count: approvals,
           dismiss_stale_reviews_on_push: true,
           require_code_owner_review: codeOwnerReview2,
-          require_last_push_approval: false,
+          // Team mode: whoever pushed last can't be the one who approves, so a reviewer can't
+          // approve and then slip in one more commit.
+          require_last_push_approval: codeOwnerReview2,
           required_review_thread_resolution: false
         }
       },
       {
         type: "required_status_checks",
-        parameters: { strict_required_status_checks_policy: false, required_status_checks: [{ context: "validate" }] }
+        parameters: { strict_required_status_checks_policy: false, required_status_checks: [{ context: "validate", integration_id: GITHUB_ACTIONS_APP_ID }] }
       }
     ]
   };
@@ -32158,12 +32324,52 @@ function rulesetTitle(o, branch) {
   if (o.approvals === 0) return head + `you're the only maintainer, so pull requests need no approval; add --reviewer <teammate> for real review. Also ${rest}`;
   return head + `pull requests with ${o.approvals} approval${o.approvals === 1 ? "" : "s"}, no code owner review, ${rest}. Warning: you're the only maintainer and can't approve your own pull requests, so you may be unable to merge; use --approvals 0 or add --reviewer <teammate>`;
 }
-function planSetup(gh, o) {
+function workflowPermissions(gh, repo) {
+  const r = gh(["api", "-X", "GET", "-H", "Accept: application/vnd.github+json", `repos/${repo}/actions/permissions/workflow`]);
+  if (r.status !== 0) return { error: explain("", r.stderr + r.stdout) };
+  try {
+    const p = JSON.parse(r.stdout);
+    if (typeof p?.default_workflow_permissions === "string" && typeof p.can_approve_pull_request_reviews === "boolean") {
+      return { current: { default_workflow_permissions: p.default_workflow_permissions, can_approve_pull_request_reviews: p.can_approve_pull_request_reviews } };
+    }
+    return { error: "GitHub's answer didn't include them" };
+  } catch {
+    return { error: "GitHub's answer wasn't JSON" };
+  }
+}
+function workflowPermissionSteps(gh, repo, notes) {
+  const found = workflowPermissions(gh, repo);
+  if (!found.current) {
+    notes.push(
+      `Couldn't read the repository's Actions workflow permissions (${found.error}); an organization or enterprise policy may set them. Check by hand in Settings -> Actions -> General -> Workflow permissions: "Read repository contents and packages permissions" selected and "Allow GitHub Actions to create and approve pull requests" off. Otherwise any workflow could approve a flags pull request in place of a person.`
+    );
+    return [];
+  }
+  const path6 = `repos/${repo}/actions/permissions/workflow`;
+  const steps = [];
+  if (found.current.can_approve_pull_request_reviews) {
+    const body = { default_workflow_permissions: found.current.default_workflow_permissions, can_approve_pull_request_reviews: false };
+    steps.push({
+      title: `Actions: turn off "Allow GitHub Actions to create and approve pull requests", so no workflow can approve a flags pull request in place of a person`,
+      run: () => api(gh, "PUT", path6, body)
+    });
+  }
+  if (found.current.default_workflow_permissions === "write") {
+    const body = { default_workflow_permissions: "read", can_approve_pull_request_reviews: false };
+    steps.push({
+      title: `Actions: GITHUB_TOKEN gets read access by default, not write (the FlagOps workflows ask for what they need)`,
+      run: () => api(gh, "PUT", path6, body)
+    });
+  }
+  return steps;
+}
+function planSetup(gh, o, notes = []) {
   const reviewerIds = () => o.reviewers.map((login) => api(gh, "GET", `users/${login}`).id);
   const branch = defaultBranch(gh, o.repo);
   const ruleset = rulesetBody(o.approvals, codeOwnerReview(o));
   const staleNonProd = stalePolicies(gh, o.repo, "non-production", branch);
   const staleProd = stalePolicies(gh, o.repo, "production", branch);
+  const workflowSteps = workflowPermissionSteps(gh, o.repo, notes);
   return [
     {
       title: `Variable FLAGSMITH_API_URL = ${o.apiUrl}`,
@@ -32194,7 +32400,8 @@ function planSetup(gh, o) {
         if (existing) api(gh, "PUT", `repos/${o.repo}/rulesets/${existing.id}`, ruleset);
         else api(gh, "POST", `repos/${o.repo}/rulesets`, ruleset);
       }
-    }
+    },
+    ...workflowSteps
   ];
 }
 function otherWriters(gh, repo, me) {
@@ -32343,7 +32550,15 @@ for (const method of ["log", "error"]) {
   console[method] = (...args) => write(...args.map((a) => typeof a === "string" ? guardOutput(a) : a));
 }
 var program2 = new Command();
-program2.name("flagops").description("Manage Flagsmith flags like code: every change reviewed in a pull request.");
+function packageVersion() {
+  try {
+    const dir = typeof __dirname === "string" ? __dirname : ".";
+    return JSON.parse((0, import_node_fs2.readFileSync)(import_node_path5.default.join(dir, "..", "package.json"), "utf8")).version ?? "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+program2.name("flagops").description("Manage Flagsmith flags like code: every change reviewed in a pull request.").version(packageVersion(), "-V, --version");
 function client() {
   const { apiUrl, adminKey } = getConfig();
   return new FlagsmithClient(apiUrl, adminKey);
@@ -32429,7 +32644,9 @@ program2.command("setup-github").description("Set up the GitHub side for this re
   const mode = reviewMode(me, reviewers, givenApprovals, writers);
   for (const note of mode.notes) console.log(`Note: ${note}`);
   const { solo, blockAdminBypass, approvals, teammates } = mode;
-  const steps = planSetup(realGh, { repo, apiUrl, adminKey, environmentKeys, reviewers, approvals, blockAdminBypass, solo });
+  const planNotes = [];
+  const steps = planSetup(realGh, { repo, apiUrl, adminKey, environmentKeys, reviewers, approvals, blockAdminBypass, solo }, planNotes);
+  for (const note of planNotes) console.log(`Note: ${note}`);
   console.log(`
 Plan for ${repo}:`);
   for (const step of steps) console.log(`  - ${step.title}`);
@@ -32492,15 +32709,23 @@ program2.command("pull").description("Export each environment's flags to <dir>/<
     const live = await source.readLive(env);
     const states = [...live].map(([, l]) => ({ id: l.stateId, feature: l.featureId, enabled: l.enabled, feature_state_value: l.value, identity: null, feature_segment: null }));
     const overrides = new Map([...live].map(([name, l]) => [name, l.overrides ?? []]));
-    files.push({ target, file: buildFlagFile(env.name, features, states, overrides, segmentCount) });
+    const variants = /* @__PURE__ */ new Map();
+    for (const [name, l] of live) {
+      if (l.variantProblem) variants.set(name, { problem: l.variantProblem });
+      else if (l.variants) variants.set(name, { variants: Object.fromEntries(l.variants.map((v) => [v.key, v.percent])) });
+    }
+    files.push({ target, file: buildFlagFile(env.name, features, states, overrides, segmentCount, variants) });
   }
   const skipped = /* @__PURE__ */ new Map();
   if (features.some((f) => f.name === "__proto__")) skipped.set("__proto__", "a flag can't be named __proto__ in a flag file");
   const noOverrides = /* @__PURE__ */ new Map();
+  const noVariants = /* @__PURE__ */ new Map();
   for (const { file: file2 } of files) {
     for (const [name, entry] of Object.entries(file2.flags)) {
       if (entry.dropSegments) noOverrides.set(name, entry.dropSegments);
+      if (entry.dropVariants) noVariants.set(name, entry.dropVariants);
       delete entry.dropSegments;
+      delete entry.dropVariants;
     }
   }
   for (const { file: file2 } of files) {
@@ -32509,12 +32734,14 @@ program2.command("pull").description("Export each environment's flags to <dir>/<
       const name = issue2.path[0] === "flags" && typeof issue2.path[1] === "string" ? issue2.path[1] : void 0;
       if (name === void 0) throw new Error(`Environment "${file2.environment}": ${issue2.message}`);
       if (issue2.path[2] === "segments") noOverrides.set(name, issue2.message);
+      else if (issue2.path[2] === "variants") noVariants.set(name, issue2.message);
       else if (!skipped.has(name)) skipped.set(name, issue2.message);
     }
   }
   for (const { file: file2 } of files) {
     for (const name of skipped.keys()) delete file2.flags[name];
     for (const name of noOverrides.keys()) if (file2.flags[name]) delete file2.flags[name].segments;
+    for (const name of noVariants.keys()) if (file2.flags[name]) delete file2.flags[name].variants;
   }
   const envNames = environments.map((e) => e.name);
   const written = files.map((f) => import_node_path5.default.basename(f.target));
@@ -32532,6 +32759,9 @@ program2.command("pull").description("Export each environment's flags to <dir>/<
   }
   for (const [name, reason] of noOverrides) {
     console.error(`  ${JSON.stringify(name)}: segment overrides left out (${reason}); the flag's own settings were written, and its overrides stay unmanaged until that is fixed.`);
+  }
+  for (const [name, reason] of noVariants) {
+    console.error(`  ${JSON.stringify(name)}: variant weights left out (${reason}); the flag's own settings were written, and its weights stay unmanaged until that is fixed.`);
   }
   if (!opts.prune && mismatch) {
     console.error(`  ${mismatch} The flag files already in ${opts.dir} were left alone.`);
@@ -32617,12 +32847,8 @@ program2.command("apply").description("Make Flagsmith match the YAML files (neve
   const project = await resolveProject(fs2, opts.project);
   const plans = await buildPlans(adminSource(fs2, project.id), opts.dir, opts.env, opts.skipEnv);
   if (!opts.production) {
-    const prod = plans.filter((p) => isProduction(p.environment)).map((p) => p.environment);
-    if (prod.length > 0) {
-      throw new Error(
-        `${prod.join(", ")} looks like production, and this apply doesn't apply production (--no-production). Nothing changed. Leave it to the production job.`
-      );
-    }
+    const decision = productionRefusal(plans);
+    if (!decision.ok) throw new Error(decision.message);
   }
   const missingEnvs = missingEnvironments(plans);
   if (missingEnvs.length > 0) {

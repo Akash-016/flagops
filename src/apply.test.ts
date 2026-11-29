@@ -26,6 +26,8 @@ function fakeClient(failOn?: string) {
       { id: 81, segment: 8, segment_name: "staff", priority: 1 },
     ],
     setPriorities: (order: { id: number; priority: number }[]) => call(`setPriorities ${order.map((o) => o.id).join(",")}`),
+    updateVariants: (s: { stateId: number; featureId: number; environmentId: number }, values: unknown) =>
+      call(`updateVariants ${s.stateId} ${s.featureId} ${s.environmentId} ${JSON.stringify(values)}`),
   };
   return { client: client as unknown as FlagsmithClient, calls };
 }
@@ -103,6 +105,58 @@ describe("applyPlans", () => {
   it("doesn't plan overrides for an archived flag missing from Flagsmith", () => {
     const plan = planned({ ghost: { archived: true, enabled: true, value: null, segments: [{ segment: "beta", enabled: true, value: null }] } }, new Map());
     expect(plan.changes.map((c) => c.kind)).toEqual(["archived"]);
+  });
+});
+
+describe("applyPlans: variant weights", () => {
+  const mv: LiveFlags = new Map([
+    [
+      "btn",
+      {
+        enabled: true,
+        value: "blue",
+        stateId: 9,
+        featureId: 5,
+        multivariate: true,
+        variants: [
+          { optionId: 1, key: "green", percent: 30, id: 101 },
+          { optionId: 2, key: "red", percent: 20, id: 102 },
+          { optionId: 3, key: "teal", percent: 0 }, // no weight record in this environment yet
+        ],
+      },
+    ],
+  ]);
+
+  it("sends every option's weight, with Flagsmith's ids, in one call", async () => {
+    const { client, calls } = fakeClient();
+    const plan = planned({ btn: { enabled: true, value: "blue", variants: { green: 40, teal: 10 } } }, mv);
+    const result = await applyPlans(client, 1, [plan]);
+    expect(result).toEqual({ applied: ["Production: ~ btn variants"] });
+    expect(calls).toEqual([
+      'updateVariants 9 5 3 [{"id":101,"multivariate_feature_option":1,"percentage_allocation":40},{"id":102,"multivariate_feature_option":2,"percentage_allocation":0},{"multivariate_feature_option":3,"percentage_allocation":10}]',
+    ]);
+  });
+
+  it("sets the control value first, then the weights, and stops if a write fails", async () => {
+    const { client, calls } = fakeClient("updateState 9");
+    const plan = planned({ btn: { enabled: true, value: "black", variants: { green: 30 } } }, mv);
+    const result = await applyPlans(client, 1, [plan]);
+    expect(calls).toEqual(["updateState 9"]);
+    expect(result.failed?.what).toBe("Production: ~ btn");
+  });
+
+  it("changes no weights for a flag without variants in YAML", async () => {
+    const { client, calls } = fakeClient();
+    const plan = planned({ btn: { enabled: true, value: "black" } }, mv);
+    await applyPlans(client, 1, [plan]);
+    expect(calls).toEqual(["updateState 9"]);
+  });
+
+  it("changes nothing in an environment that uses feature versioning", async () => {
+    const { client, calls } = fakeClient();
+    const plan = planned({ btn: { enabled: true, value: "blue", variants: { green: 40 } } }, mv, { env: { ...env, use_v2_feature_versioning: true } });
+    await expect(applyPlans(client, 1, [plan])).rejects.toThrow(/feature versioning/);
+    expect(calls).toEqual([]);
   });
 });
 

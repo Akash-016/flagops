@@ -51,6 +51,9 @@ function explain(path: string, output: string): string {
   if (/billing plan/i.test(output)) {
     return "GitHub's plan for this repository doesn't allow required reviewers (in private repositories they need GitHub Enterprise). Make the repository public, or run again without --reviewer to set up everything else.";
   }
+  if (/HTTP 409/.test(output) && path.endsWith("/actions/permissions/workflow")) {
+    return "an organization or enterprise policy sets the workflow permissions; change them there.";
+  }
   if (/HTTP 403|Resource not accessible|Must have admin rights/i.test(output)) {
     return "you need admin rights on the repository (and a gh login with the repo scope: gh auth refresh -s repo).";
   }
@@ -155,6 +158,10 @@ function environment(
   }
 }
 
+// The GitHub Actions app. Tying the required check to it means a commit status named "validate"
+// posted by anyone else (a writer with a token, another app) can't stand in for the real run.
+export const GITHUB_ACTIONS_APP_ID = 15368;
+
 export function rulesetBody(approvals: number, codeOwnerReview = true) {
   return {
     name: RULESET_NAME,
@@ -170,13 +177,15 @@ export function rulesetBody(approvals: number, codeOwnerReview = true) {
           required_approving_review_count: approvals,
           dismiss_stale_reviews_on_push: true,
           require_code_owner_review: codeOwnerReview,
-          require_last_push_approval: false,
+          // Team mode: whoever pushed last can't be the one who approves, so a reviewer can't
+          // approve and then slip in one more commit.
+          require_last_push_approval: codeOwnerReview,
           required_review_thread_resolution: false,
         },
       },
       {
         type: "required_status_checks",
-        parameters: { strict_required_status_checks_policy: false, required_status_checks: [{ context: "validate" }] },
+        parameters: { strict_required_status_checks_policy: false, required_status_checks: [{ context: "validate", integration_id: GITHUB_ACTIONS_APP_ID }] },
       },
     ],
   };
@@ -202,12 +211,68 @@ function rulesetTitle(o: SetupOptions, branch: string): string {
   );
 }
 
-export function planSetup(gh: Gh, o: SetupOptions): Step[] {
+export interface WorkflowPermissions {
+  default_workflow_permissions: string; // "read" or "write"
+  can_approve_pull_request_reviews: boolean;
+}
+
+// The repository's Actions workflow permissions: the GITHUB_TOKEN default, and whether workflows
+// may approve pull requests. `error` says why they couldn't be read (often an organization or
+// enterprise policy that sets them, or no admin rights).
+export function workflowPermissions(gh: Gh, repo: string): { current?: WorkflowPermissions; error?: string } {
+  const r = gh(["api", "-X", "GET", "-H", "Accept: application/vnd.github+json", `repos/${repo}/actions/permissions/workflow`]);
+  if (r.status !== 0) return { error: explain("", r.stderr + r.stdout) };
+  try {
+    const p = JSON.parse(r.stdout) as Partial<WorkflowPermissions> | null;
+    if (typeof p?.default_workflow_permissions === "string" && typeof p.can_approve_pull_request_reviews === "boolean") {
+      return { current: { default_workflow_permissions: p.default_workflow_permissions, can_approve_pull_request_reviews: p.can_approve_pull_request_reviews } };
+    }
+    return { error: "GitHub's answer didn't include them" };
+  } catch {
+    return { error: "GitHub's answer wasn't JSON" };
+  }
+}
+
+// Steps that stop a workflow's GITHUB_TOKEN from approving a flags pull request (which would meet
+// the approval rule with no person involved) and give it read access unless a workflow asks for
+// more. No step when both are already so. When they can't be read, a note asks to check by hand.
+export function workflowPermissionSteps(gh: Gh, repo: string, notes: string[]): Step[] {
+  const found = workflowPermissions(gh, repo);
+  if (!found.current) {
+    notes.push(
+      `Couldn't read the repository's Actions workflow permissions (${found.error}); an organization or enterprise policy may set them. ` +
+        `Check by hand in Settings -> Actions -> General -> Workflow permissions: "Read repository contents and packages permissions" selected and ` +
+        `"Allow GitHub Actions to create and approve pull requests" off. Otherwise any workflow could approve a flags pull request in place of a person.`,
+    );
+    return [];
+  }
+  const path = `repos/${repo}/actions/permissions/workflow`;
+  const steps: Step[] = [];
+  if (found.current.can_approve_pull_request_reviews) {
+    const body = { default_workflow_permissions: found.current.default_workflow_permissions, can_approve_pull_request_reviews: false };
+    steps.push({
+      title: `Actions: turn off "Allow GitHub Actions to create and approve pull requests", so no workflow can approve a flags pull request in place of a person`,
+      run: () => api(gh, "PUT", path, body),
+    });
+  }
+  if (found.current.default_workflow_permissions === "write") {
+    const body = { default_workflow_permissions: "read", can_approve_pull_request_reviews: false };
+    steps.push({
+      title: `Actions: GITHUB_TOKEN gets read access by default, not write (the FlagOps workflows ask for what they need)`,
+      run: () => api(gh, "PUT", path, body),
+    });
+  }
+  return steps;
+}
+
+// Notes (things to check by hand) go into `notes`.
+export function planSetup(gh: Gh, o: SetupOptions, notes: string[] = []): Step[] {
   const reviewerIds = () => o.reviewers.map((login) => api<{ id: number }>(gh, "GET", `users/${login}`).id);
   const branch = defaultBranch(gh, o.repo);
   const ruleset = rulesetBody(o.approvals, codeOwnerReview(o));
   const staleNonProd = stalePolicies(gh, o.repo, "non-production", branch);
   const staleProd = stalePolicies(gh, o.repo, "production", branch);
+  const workflowSteps = workflowPermissionSteps(gh, o.repo, notes);
   return [
     {
       title: `Variable FLAGSMITH_API_URL = ${o.apiUrl}`,
@@ -243,6 +308,7 @@ export function planSetup(gh: Gh, o: SetupOptions): Step[] {
         else api(gh, "POST", `repos/${o.repo}/rulesets`, ruleset);
       },
     },
+    ...workflowSteps,
   ];
 }
 

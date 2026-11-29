@@ -20,10 +20,22 @@ export interface InitOptions {
 
 export const DEFAULT_NON_PRODUCTION = ["Development", "Staging"];
 
-// The environments that are not production-like, in the order changes flow (development, then
-// staging, each group alphabetical). Empty when every name looks like production.
+// A name that clearly says "not production": a word starting with dev, local, sandbox, test, qa,
+// uat, stag, int(egration), demo, preview, nonprod or preprod. Only these go into the default list,
+// so a production environment with an unusual name ("EUProd", "Main", "本番") is never applied by
+// the job without approval just because the name check missed it.
+const NON_PROD_WORD = /^(dev|local|sandbox|test|qa|uat|stag|int|demo|preview|nonprod|preprod)/;
+export function looksNonProduction(name: string): boolean {
+  if (isProduction(name)) return false;
+  const folded = name.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const words = folded.split(/[^a-z0-9]+/).filter(Boolean);
+  return words.some((w) => NON_PROD_WORD.test(w)) || /\b(non|pre)[^a-z0-9]*(prod|prd|live)/.test(folded);
+}
+
+// The environments whose names clearly say non-production, in the order changes flow
+// (development, then staging, each group alphabetical). Empty when none do.
 export function defaultNonProduction(envNames: string[]): string[] {
-  return sortByEnvironment(envNames.filter((name) => !isProduction(name)).map((environment) => ({ environment }))).map((e) => e.environment);
+  return sortByEnvironment(envNames.filter(looksNonProduction).map((environment) => ({ environment }))).map((e) => e.environment);
 }
 
 // The non-production list init uses when --non-production isn't given: the non-production
@@ -50,9 +62,12 @@ export async function pickNonProduction(
     const first = (err instanceof Error ? err.message : String(err)).split("\n")[0];
     return fallback(`couldn't read the flag files in ${dir}/: ${first}`);
   }
-  const list = defaultNonProduction(files.map((f) => f.environment));
-  if (list.length === 0) return fallback(`every flag file in ${dir}/ looks like production`);
-  return { list, note: `Non-production list from ${dir}/: ${list.join(", ")}` };
+  const envNames = files.map((f) => f.environment);
+  const list = defaultNonProduction(envNames);
+  const left = envNames.filter((n) => !list.includes(n) && !isProduction(n));
+  const leftNote = left.length > 0 ? `. Left to the job that waits for approval: ${left.join(", ")}. Pass --non-production to choose yourself` : "";
+  if (list.length === 0) return fallback(`no flag file in ${dir}/ is clearly non-production${leftNote}`);
+  return { list, note: `Non-production list from ${dir}/: ${list.join(", ")}${leftNote}` };
 }
 
 // YAML-safe: plain words stay as they are, anything else is quoted.
@@ -184,7 +199,7 @@ export function checklist(opts: InitOptions, repo?: string): string {
   const settings = repo ? `https://github.com/${repo}/settings` : "your repository's Settings";
   return [
     "Left to do in GitHub. The quickest way: flagops setup-github --create-keys --reviewer <teammate>",
-    "Or by hand (45-90 minutes; the README's quick start has details):",
+    "Or by hand (45-90 minutes; docs/setup-github.md in the FlagOps repository has details):",
     "",
     `1. Variable FLAGSMITH_API_URL, your Flagsmith API address (${repo ? `${settings}/variables/actions` : "Settings -> Secrets and variables -> Actions -> Variables"}):`,
     "     gh variable set FLAGSMITH_API_URL --body https://flagsmith.example.com/api/v1",
